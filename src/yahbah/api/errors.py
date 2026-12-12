@@ -1,7 +1,7 @@
 """Error bodies of the API routes (contract §8): {"detail": {"code", "message", "run_id"?}}."""
 from fastapi import HTTPException
 
-from yahbah.jobs import AlreadyApplied, RunInFlight
+from yahbah.jobs import AlreadyApplied, ProfileMissing, RunInFlight
 
 
 def api_error(status_code: int, code: str, message: str, run_id=None) -> HTTPException:
@@ -11,8 +11,11 @@ def api_error(status_code: int, code: str, message: str, run_id=None) -> HTTPExc
     return HTTPException(status_code=status_code, detail=detail)
 
 
-def enqueue_refused(exc: AlreadyApplied | RunInFlight) -> HTTPException:
-    """409 for a posting that can't take a new run (yahbah.jobs.submit_job_for_application)."""
+def enqueue_refused(exc: AlreadyApplied | RunInFlight | ProfileMissing) -> HTTPException:
+    """409 for a run that can't be created (yahbah.jobs.submit_job_for_application): the posting can't take
+    a new run, or the user has no profile to apply with."""
+    if isinstance(exc, ProfileMissing):
+        return api_error(409, "profile_missing", f"Fill in the Profile page for {exc.user.name} before applying.")
     if isinstance(exc, AlreadyApplied):
         return api_error(409, "already_applied", f"This job was already applied to, or may have been "
                                                  f"({exc.blocker.reason}).", exc.blocker.run_id)

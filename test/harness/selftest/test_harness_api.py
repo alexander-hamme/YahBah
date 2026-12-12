@@ -14,8 +14,9 @@ def test_the_test_app_has_every_route_of_the_real_app() -> None:
     assert _routes(make_app()) == _routes(app)
 
 
-async def test_validation_errors_have_the_contract_error_body() -> None:
-    """Contract §8: FastAPI's own 422s are {"detail": {"code": "invalid_request", "message": ...}}."""
+async def test_validation_errors_have_the_contract_error_body(db) -> None:
+    """Contract §8: FastAPI's own 422s are {"detail": {"code": "invalid_request", "message": ...}} (after the
+    active user, a database row, is resolved)."""
     async with api_client(FakeTemporal()) as client:
         resp = await client.post("/jobs", json={})
     assert resp.status_code == 422, resp.text

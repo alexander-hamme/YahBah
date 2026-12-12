@@ -12,6 +12,7 @@ config/personal.yaml
 config/personal.*.yaml
 !config/personal.example.yaml
 config/settings.yaml
+config/users/
 backups/
 .next/
 Next Steps.rtf
@@ -19,3 +20,7 @@ frontend/node_modules
 frontend/.next
 .idea/vcs.xml
 .idea/
+
+# local agent scratch and personal backups
+.claude/
+config/*.bak

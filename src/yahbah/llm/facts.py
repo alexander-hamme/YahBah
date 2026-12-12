@@ -2,7 +2,7 @@
 The applicant's fact store: what every answer on an application form rests on.
 
 Two sources, one catalog:
-- YAML facts: the typed `facts:` list in config/personal.yaml (`source: applicant_verified`),
+- YAML facts: the typed `facts:` list in the user's config/users/<slug>/personal.yaml (`source: applicant_verified`),
   validated here. A fact still holding a placeholder value (empty, `<...>`, "TODO", a 555 phone
   number, an example.com address, ...) is left out and reported in `FactCatalog.placeholders`.
 - Profile facts: the ApplicantProfile row as `profile.<field>` facts (`source: profile`), built in
@@ -15,18 +15,20 @@ Kinds and descriptions are retrieval aids for the answer models; nothing in code
 its id or kind. Validation messages name the fact index, the field and the problem, never a value.
 """
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any, Literal
 
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, field_validator
 
-from yahbah.config import load_prompts_config
+from yahbah.config import load_personal_config
 from yahbah.llm.profile import _education, _education_line, _experience, _experience_line, scalar_values
 
-__all__ = ["Fact", "FactCatalog", "FactsConfigError", "is_placeholder", "load_facts", "value_text", "yaml_fact_value"]
+__all__ = ["Fact", "FactCatalog", "FactsConfigError", "is_placeholder", "load_facts", "parse_yaml_fact",
+           "validate_yaml_facts", "value_text", "yaml_fact_value"]
 
 DataType = Literal["text", "boolean", "number", "date", "relative_availability", "list"]
 
@@ -36,13 +38,13 @@ _ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _NUMBER = re.compile(r"^-?\d+(\.\d+)?$")
 _BOOLEANS = {"yes": True, "true": True, "no": False, "false": False}
 _FROM_YAML = "yaml"  # validation context: the fact comes from personal.yaml
-_LEGACY_KNOWN_ANSWERS = ('config/personal.yaml still has known_answers: run "uv run python '
-                         'scripts/migrate_known_answers.py", review config/personal.facts-draft.yaml, move its '
-                         'facts: list into personal.yaml and delete known_answers.')
+_LEGACY_KNOWN_ANSWERS = ('personal.yaml still has known_answers: run "uv run python '
+                         'scripts/migrate_known_answers.py --user <slug>", review the personal.facts-draft.yaml it '
+                         'writes next to it, move its facts: list into personal.yaml and delete known_answers.')
 
 
 class FactsConfigError(Exception):
-    """config/personal.yaml's facts: list is invalid. The message names each problem, never a value."""
+    """A personal.yaml's facts: list is invalid. The message names each problem, never a value."""
 
 
 class Fact(BaseModel):
@@ -149,20 +151,22 @@ def value_text(value: Any) -> str:
     return ", ".join(value) if isinstance(value, list) else str(value)
 
 
+_ZERO_RE = re.compile(r"^0+$")  # all zeros: a dummy value, except in a number fact
 _PLACEHOLDER_RES = (
     re.compile(r"<[^>]+>"),
     re.compile(r"\b(todo|tbd|tba|fixme|changeme|replace me|lorem ipsum)\b", re.IGNORECASE),
     re.compile(r"^your\s", re.IGNORECASE),
-    re.compile(r"^0+$"),
+    _ZERO_RE,
     re.compile(r"^(\+?1[\s.-]?)?555[\s.-]?555[\s.-]?5555$"),
     re.compile(r"example\.(com|org|net)", re.IGNORECASE),
 )
 
 
-def is_placeholder(value: Any) -> bool:
-    """A YAML fact value that was never filled in (template text, a dummy number or address)."""
+def is_placeholder(value: Any, data_type: str = "text") -> bool:
+    """A YAML fact value that was never filled in (template text, a dummy number or address). A number
+    fact may be 0 ("years of X: 0"), so the all-zeros pattern doesn't apply to it."""
     text = value_text(value).strip()
-    return not text or any(r.search(text) for r in _PLACEHOLDER_RES)
+    return not text or any(r.search(text) for r in _PLACEHOLDER_RES if not (data_type == "number" and r is _ZERO_RE))
 
 
 @dataclass(frozen=True)
@@ -189,12 +193,13 @@ class FactCatalog:
         return [value_text(f.value) for f in self._select(ids)]
 
 
-def _yaml_facts() -> tuple[list[Fact], list[str]]:
-    """personal.yaml's facts, validated: (usable facts, placeholder ids). Raises FactsConfigError."""
-    config = load_prompts_config()
-    if config.get("legacy_known_answers"):
-        raise FactsConfigError(_LEGACY_KNOWN_ANSWERS)
-    raw = config.get("facts") or []
+def parse_yaml_fact(item: Mapping[str, Any]) -> Fact:
+    """One personal.yaml fact, validated as the YAML loader validates it. Raises ValidationError."""
+    return Fact.model_validate(dict(item), context=_FROM_YAML)
+
+
+def validate_yaml_facts(raw: object) -> tuple[list[Fact], list[str]]:
+    """A raw facts: list, validated: (usable facts, placeholder ids). Raises FactsConfigError."""
     if not isinstance(raw, list):
         raise FactsConfigError("facts: must be a list of facts")
     errors: list[str] = []
@@ -206,7 +211,7 @@ def _yaml_facts() -> tuple[list[Fact], list[str]]:
             errors.append(f"facts[{i}]: must be a mapping of fact fields")
             continue
         try:
-            fact = Fact.model_validate(item, context=_FROM_YAML)
+            fact = parse_yaml_fact(item)
         except ValidationError as exc:
             errors.extend(f"facts[{i}].{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors())
             continue
@@ -214,13 +219,21 @@ def _yaml_facts() -> tuple[list[Fact], list[str]]:
             errors.append(f"facts[{i}].id: duplicate id {fact.id!r}")
             continue
         seen.add(fact.id)
-        if is_placeholder(fact.value):
+        if is_placeholder(fact.value, fact.data_type):
             placeholders.append(fact.id)
         else:
             facts.append(fact)
     if errors:
-        raise FactsConfigError("config/personal.yaml facts: " + "; ".join(errors))
+        raise FactsConfigError("personal.yaml facts: " + "; ".join(errors))
     return facts, placeholders
+
+
+def _yaml_facts(personal_path: Path) -> tuple[list[Fact], list[str]]:
+    """The user's personal.yaml facts, validated: (usable facts, placeholder ids). Raises FactsConfigError."""
+    config = load_personal_config(personal_path)
+    if config.get("legacy_known_answers"):
+        raise FactsConfigError(_LEGACY_KNOWN_ANSWERS)
+    return validate_yaml_facts(config.get("facts") or [])
 
 
 # One-line descriptions of the fixed profile fields (fact id "profile.<field>").
@@ -268,10 +281,11 @@ def _profile_facts(profile: Any, account_email: str | None) -> list[Fact]:
     return out
 
 
-def load_facts(profile: Any, *, account_email: str | None = None) -> FactCatalog:
-    """Every fact an answer may rest on: personal.yaml's facts, then the profile's. account_email (the
-    run's alias) replaces the profile email. Raises FactsConfigError for an invalid facts: list."""
-    facts, placeholders = _yaml_facts()
+def load_facts(profile: Any, personal_path: Path, *, account_email: str | None = None) -> FactCatalog:
+    """Every fact an answer may rest on: the user's personal.yaml facts (personal_path), then the profile's.
+    account_email (the run's alias) replaces the profile email. Raises FactsConfigError for an invalid
+    facts: list."""
+    facts, placeholders = _yaml_facts(personal_path)
     if placeholders:
         logger.warning(f"[facts] placeholder values ignored: {', '.join(placeholders)}")
     catalog = {f.id: f for f in facts}
@@ -279,11 +293,11 @@ def load_facts(profile: Any, *, account_email: str | None = None) -> FactCatalog
     return FactCatalog(facts=catalog, placeholders=tuple(placeholders))
 
 
-def yaml_fact_value(kind: str) -> str | None:
-    """The value of the first personal.yaml fact of this kind, as text (None if there is none, or the
-    facts: list is invalid)."""
+def yaml_fact_value(kind: str, personal_path: Path) -> str | None:
+    """The value of the first fact of this kind in the user's personal.yaml, as text (None if there is
+    none, or the facts: list is invalid)."""
     try:
-        facts, _ = _yaml_facts()
+        facts, _ = _yaml_facts(personal_path)
     except FactsConfigError as exc:
         logger.warning(f"[facts] {exc}")
         return None

@@ -214,7 +214,7 @@ async def check_duplicate_activity(input_: DuplicateCheckInput) -> DuplicateChec
     """
     1. Updates the JobPosting with extracted metadata (canonical_url, title,
        company, location) — filling in blanks without overwriting known values.
-    2. Asks possibly_applied() (contract §5) about every posting that is the same job:
+    2. Asks possibly_applied() (contract §5) for the run's user about every posting that is the same job:
        a. this posting, and any posting with the same canonical URL;
        b. any posting with the same title + company + location, if its blocking run
           applied within settings.duplicate_window_days.
@@ -292,7 +292,7 @@ async def check_duplicate_activity(input_: DuplicateCheckInput) -> DuplicateChec
                     JobPosting.id != posting.id)
             )).scalars().all()
         for posting_id in same_url:
-            if blocker := await possibly_applied(session, posting_id, exclude_run_id=run.id):
+            if blocker := await possibly_applied(session, run.user_id, posting_id, exclude_run_id=run.id):
                 return duplicate(blocker, "canonical URL" if posting_id != posting.id else "this posting")
 
         # ── B: title + company + location within the window ───────────────────
@@ -306,7 +306,7 @@ async def check_duplicate_activity(input_: DuplicateCheckInput) -> DuplicateChec
                     JobPosting.id.not_in(same_url))
             )).scalars().all()
             for posting_id in same_job:
-                blocker = await possibly_applied(session, posting_id, exclude_run_id=run.id)
+                blocker = await possibly_applied(session, run.user_id, posting_id, exclude_run_id=run.id)
                 if blocker and await _recent(session, blocker, window_start):
                     return duplicate(blocker, f"'{input_.job_title}' at '{input_.job_company}' in "
                                               f"'{input_.job_location}' within the last "

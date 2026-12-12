@@ -15,6 +15,7 @@ import pytest
 from temporalio.exceptions import ApplicationError
 
 from harness.forms import CappedAsyncio
+from harness.profile import personal_file
 
 NOW = datetime.now(timezone.utc)
 FIELD = {"key": "1", "label": "First name", "field_type": "text", "required": True, "options": []}
@@ -57,13 +58,19 @@ def registry(monkeypatch):
     return fresh
 
 
+def applicant_of(profile):
+    """A load_applicant() stub: the default user with `profile` and the synthetic personal.yaml."""
+    async def load(run_id):
+        return SimpleNamespace(profile=profile, personal_path=personal_file(), user=SimpleNamespace(slug="default"))
+    return load
+
+
 @pytest.fixture
 def browser_activities(monkeypatch, registry):
     """yahbah.workflows.activities.browser with the page-level code faked out."""
     from yahbah.workflows.activities import browser
 
-    async def profile():
-        return SimpleNamespace(resume_path="/tmp/resume.pdf", email="jane@example.test")
+    profile = SimpleNamespace(resume_path="/tmp/resume.pdf", email="jane@example.test")
 
     async def no_discover(session, trace):
         return None
@@ -74,7 +81,7 @@ def browser_activities(monkeypatch, registry):
     async def read_values(session, keys):
         return {k: {"value": "Jane"} for k in keys}
 
-    monkeypatch.setattr(browser, "_load_profile", profile)
+    monkeypatch.setattr(browser, "load_applicant", applicant_of(profile))
     monkeypatch.setattr(browser, "discover", no_discover)
     monkeypatch.setattr(browser, "get_form_schema", form_schema)
     monkeypatch.setattr(browser, "read_values", read_values)
@@ -117,7 +124,8 @@ async def test_submit_claims_before_clicking_and_appends_each_rounds_evidence(
     await env.call(registry.open, str(run_id), "https://jobs.harness.example/acme/1")
     clicked = []
 
-    async def submit_and_verify(session, board, ctx, *, email, already_attempted, claim, record, map_new_fields, beat):
+    async def submit_and_verify(session, board, ctx, *, email, already_attempted, claim, record, map_new_fields, beat,
+                                trace):
         assert map_new_fields is None and not already_attempted
         assert ctx.baseline == {"7": "site-prefilled"}, "the approved re-fill's baseline didn't reach submit"
         assert (await db.run(run_id))["submit_attempted_at"] is None
@@ -206,7 +214,7 @@ async def test_the_agent_tripwire_records_a_possible_submission(
     assert (await db.run(run_id))["submit_attempted_at"] is not None
     assert await claims(db) == [{"posting_key": str(posting), "run_id": run_id}]
     async with db.session() as session:
-        assert (await possibly_applied(session, posting)).run_id == run_id
+        assert (await possibly_applied(session, await db.default_user_id(), posting)).run_id == run_id
 
 
 # ── fill: evidence, review re-fills ───────────────────────────────────────────
@@ -301,10 +309,7 @@ def llm_activities(monkeypatch, applicant_facts):
     from harness.profile import applicant
     from yahbah.workflows.activities import llm as module
 
-    async def profile():
-        return applicant()
-
-    monkeypatch.setattr(module, "_load_profile", profile)
+    monkeypatch.setattr(module, "load_applicant", applicant_of(applicant()))
     return module
 
 
@@ -375,10 +380,7 @@ async def test_fields_that_appear_while_filling_are_answered_with_the_jobs_compa
         db, activity_env, llm, browser_activities, registry, applicant_facts, monkeypatch) -> None:
     from harness.profile import applicant
 
-    async def profile():
-        return applicant()
-
-    monkeypatch.setattr(browser_activities, "_load_profile", profile)
+    monkeypatch.setattr(browser_activities, "load_applicant", applicant_of(applicant()))
     _, run_id = await running_run(db)
     script_unanswerable(llm)
     env = activity_env(workflow_id=f"application-{run_id}")
@@ -471,10 +473,7 @@ async def test_fields_that_appear_while_filling_are_verified_with_the_job_offers
         db, activity_env, llm, browser_activities, registry, applicant_facts, monkeypatch) -> None:
     from harness.profile import applicant
 
-    async def profile():
-        return applicant()
-
-    monkeypatch.setattr(browser_activities, "_load_profile", profile)
+    monkeypatch.setattr(browser_activities, "load_applicant", applicant_of(applicant()))
     _, run_id = await running_run(db)
     script_one_answered_one_missing(llm)
     env = activity_env(workflow_id=f"application-{run_id}")
@@ -850,3 +849,70 @@ async def test_a_headed_runs_fill_evidence_says_so(db, activity_env, browser_act
     rows = await db.fetchall("SELECT artifact_type, artifact_metadata FROM application_artifact ORDER BY created_at")
     assert [(r["artifact_type"], r["artifact_metadata"].get("headed")) for r in rows] == [
         ("submitted_values", True), ("screenshot", True)]
+
+
+# ── the headed SUBMIT rerun after a headless captcha (contract §2, §6) ────────
+
+@pytest.mark.parametrize("after_claim", [False, True], ids=["before_the_claim", "after_the_claim"])
+async def test_a_submit_captcha_tells_the_workflow_whether_the_claim_was_taken(
+        db, activity_env, browser_activities, registry, monkeypatch, after_claim) -> None:
+    """The workflow reruns submit headed only on submit_attempted False: a captcha from locate_submit (before the
+    claim), never one the post-submit model names after the click."""
+    from yahbah.agent.discover import StageFailed
+
+    posting, run_id = await running_run(db)
+    env = activity_env(workflow_id=f"application-{run_id}")
+    await env.call(registry.open, str(run_id), "https://jobs.harness.example/acme/1")
+
+    async def submit_and_verify(session, board, ctx, *, claim, **kwargs):
+        if after_claim:
+            assert await claim()
+        raise StageFailed("captcha", "turnstile checkbox did not pass; no token")
+
+    monkeypatch.setattr(browser_activities, "submit_and_verify", submit_and_verify)
+    with pytest.raises(ApplicationError) as exc:
+        await env.call(browser_activities.submit_activity, submit_input(run_id))
+    assert (exc.value.type, exc.value.non_retryable) == ("captcha", True)
+    assert exc.value.details == ({"submit_attempted": after_claim},)
+    assert ((await db.run(run_id))["submit_attempted_at"] is not None) is after_claim
+    assert len(await claims(db)) == int(after_claim)
+    [shot] = await db.fetchall("SELECT artifact_metadata FROM application_artifact WHERE artifact_type = 'screenshot'")
+    assert shot["artifact_metadata"] == {"step": "submit_failed", "headed": False}
+
+
+async def test_a_headed_submit_replaces_the_runs_headless_browser_and_its_evidence_says_headed(
+        db, activity_env, browser_activities, registry, monkeypatch) -> None:
+    """The rerun's guard if the workflow's close didn't reach this worker's browser: a headed submit never
+    clicks in the headless browser that failed the captcha; it re-opens headed and re-fills."""
+    from yahbah.config import settings
+
+    monkeypatch.setattr(settings, "browser_headless", True)
+    _, run_id = await running_run(db)
+    env = activity_env(workflow_id=f"application-{run_id}")
+    headless = await env.call(registry.open, str(run_id), "https://jobs.harness.example/acme/1")
+    assert headless.browser_profile.headless is True
+    seen = {}
+
+    async def fill_form(session, board, ctx, map_new_fields=None, beat=None):
+        seen["refilled_in"] = session
+        return []
+
+    async def submit_and_verify(session, board, ctx, *, claim, record, **kwargs):
+        seen["submitted_in"] = session
+        assert await claim()
+        await record({"round": 1, "verdict": "submitted"})
+        return SimpleNamespace(confirmation_url="u", confirmation_text="Thanks", confirmation_html="")
+
+    monkeypatch.setattr(browser_activities, "fill_form", fill_form)
+    monkeypatch.setattr(browser_activities, "submit_and_verify", submit_and_verify)
+    submit = submit_input(run_id)
+    submit.headed = True
+    await env.call(browser_activities.submit_activity, submit)
+
+    assert headless.killed
+    assert seen["submitted_in"] is seen["refilled_in"] is not headless
+    assert seen["submitted_in"].browser_profile.headless is False
+    rows = await db.fetchall("SELECT artifact_type, artifact_metadata FROM application_artifact "
+                             "WHERE artifact_type IN ('submit_evidence', 'screenshot') ORDER BY created_at")
+    assert [(r["artifact_type"], r["artifact_metadata"]) for r in rows] == [
+        ("submit_evidence", {"headed": True}), ("screenshot", {"step": "confirmation", "headed": True})]

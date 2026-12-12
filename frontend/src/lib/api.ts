@@ -5,16 +5,26 @@ import type {
   ApplicationStats,
   Artifact,
   EnqueueJobResponse,
+  FactList,
+  FactUpdate,
+  NewFact,
+  NewUser,
   Outcome,
+  ProfileResponse,
+  ProfileUpdate,
   ReviewPayload,
   RunDetail,
   RuntimeSettings,
+  SavedFact,
   ScheduledJobItem,
   ScheduledJobListResponse,
   ScheduledStats,
   StatusUpdate,
   Step,
   SubmissionMode,
+  User,
+  UsersResponse,
+  UserUpdate,
 } from "./types";
 
 const BASE = "/api";
@@ -61,7 +71,8 @@ export async function errorFromResponse(res: Response): Promise<ApiError> {
   return new ApiError(res.status, { code: `http_${res.status}`, message });
 }
 
-async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
+/** fetch with the §8 error contract: a non-2xx or no response throws an ApiError. */
+async function request(url: string, init?: RequestInit): Promise<Response> {
   let res: Response;
   try {
     res = await fetch(url, init);
@@ -72,7 +83,11 @@ async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
     });
   }
   if (!res.ok) throw await errorFromResponse(res);
-  return res.json();
+  return res;
+}
+
+async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
+  return (await request(url, init)).json();
 }
 
 function postJSON<T>(url: string, body?: unknown): Promise<T> {
@@ -82,6 +97,19 @@ function postJSON<T>(url: string, body?: unknown): Promise<T> {
       ? {}
       : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
   });
+}
+
+function putJSON<T>(url: string, body: unknown): Promise<T> {
+  return fetchJSON(url, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+/** DELETE answered with 204 No Content: nothing to parse. */
+async function deleteJSON(url: string): Promise<void> {
+  await request(url, { method: "DELETE" });
 }
 
 // ── Applications ─────────────────────────────────────────────────────────
@@ -190,6 +218,63 @@ export function confirmNotSubmitted(id: string): Promise<ActionResponse> {
 
 export function artifactDownloadUrl(runId: string, artifactId: string): string {
   return `${BASE}/runs/${runId}/artifacts/${artifactId}/download`;
+}
+
+// ── Facts ────────────────────────────────────────────────────────────────
+
+/** The active user's `facts:` list (`config/users/<slug>/personal.yaml`), values included, in file order. */
+export function getFacts(): Promise<FactList> {
+  return fetchJSON(`${BASE}/facts`);
+}
+
+/** Saves a verified fact to the active user's personal.yaml (201). The response never echoes the value. */
+export function saveFact(fact: NewFact): Promise<SavedFact> {
+  return postJSON(`${BASE}/facts`, fact);
+}
+
+/** Replaces the YAML fact `id` in place; `body.id` may rename it. */
+export function updateFact(id: string, body: FactUpdate): Promise<SavedFact> {
+  return putJSON(`${BASE}/facts/${encodeURIComponent(id)}`, body);
+}
+
+export function deleteFact(id: string): Promise<void> {
+  return deleteJSON(`${BASE}/facts/${encodeURIComponent(id)}`);
+}
+
+// ── Profile ──────────────────────────────────────────────────────────────
+
+export function getProfile(): Promise<ProfileResponse> {
+  return fetchJSON(`${BASE}/profile`);
+}
+
+/** Writes `profile:` (and the cover-letter prompt) to the active user's personal.yaml, then the database copy runs read. */
+export function saveProfile(body: ProfileUpdate): Promise<ProfileResponse> {
+  return putJSON(`${BASE}/profile`, body);
+}
+
+// ── Users ────────────────────────────────────────────────────────────────
+
+export function getUsers(): Promise<UsersResponse> {
+  return fetchJSON(`${BASE}/users`);
+}
+
+/** Creates the user (201) and its `config/users/<slug>/personal.yaml`. Doesn't switch to it. */
+export function createUser(body: NewUser): Promise<User> {
+  return postJSON(`${BASE}/users`, body);
+}
+
+export function updateUser(id: string, body: UserUpdate): Promise<User> {
+  return putJSON(`${BASE}/users/${encodeURIComponent(id)}`, body);
+}
+
+/** Makes `id` the user the dashboard, worker and pollers act for. */
+export function setActiveUser(id: string): Promise<UsersResponse> {
+  return putJSON(`${BASE}/users/active`, { user_id: id });
+}
+
+/** Refused (409) for the active user and for a user with runs or scheduled jobs. */
+export function deleteUser(id: string): Promise<void> {
+  return deleteJSON(`${BASE}/users/${encodeURIComponent(id)}`);
 }
 
 // ── Settings ─────────────────────────────────────────────────────────────

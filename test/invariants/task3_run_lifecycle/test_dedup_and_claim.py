@@ -31,9 +31,10 @@ NOT_BLOCKING = {
 
 
 async def _possibly_applied(db, posting_id, **kwargs):
+    """possibly_applied() for the default user, who owns every seeded run and claim here."""
     possibly_applied = contract_symbol("possibly_applied")
     async with db.session() as session:
-        return await possibly_applied(session, posting_id, **kwargs)
+        return await possibly_applied(session, await db.default_user_id(), posting_id, **kwargs)
 
 
 @pytest.mark.parametrize("case", BLOCKING)
@@ -97,6 +98,31 @@ async def test_a_claim_with_the_wrong_workflow_id_is_denied(db) -> None:
     assert await db.fetchall("SELECT * FROM submission_claim") == []
 
 
+async def test_another_users_runs_and_claims_never_block(db) -> None:
+    """Dedup is per user: two users may apply to the same posting (one active run and one claim each)."""
+    possibly_applied = contract_symbol("possibly_applied")
+    posting = await db.seed_posting()
+    bob = await db.seed_user("bob", "Bob")
+    run_id = await db.seed_run(posting, status="SUBMIT_UNCERTAIN", submit_attempted_at=NOW, user_id=bob)
+    await db.insert("submission_claim", user_id=bob, posting_key=str(posting), run_id=run_id, claimed_at=NOW)
+    assert await _possibly_applied(db, posting) is None  # the default user's view
+    async with db.session() as session:
+        assert (await possibly_applied(session, bob, posting)).run_id == run_id
+
+
+async def test_two_users_may_each_claim_the_same_posting(db) -> None:
+    claim_submission = contract_symbol("claim_submission")
+    posting = await db.seed_posting()
+    bob = await db.seed_user("bob", "Bob")
+    mine = await db.seed_run(posting, status="RUNNING")
+    bobs = await db.seed_run(posting, status="RUNNING", user_id=bob)
+    assert await claim_submission(str(mine), f"application-{mine}", posting) is True
+    assert await claim_submission(str(bobs), f"application-{bobs}", posting) is True
+    claims = await db.fetchall("SELECT user_id, run_id FROM submission_claim ORDER BY claimed_at")
+    assert {(c["user_id"], c["run_id"]) for c in claims} == {(await db.default_user_id(), mine), (bob, bobs)}
+
+
+
 async def _check_duplicate(db, run_id, posting_id):
     from yahbah.schemas import DuplicateCheckInput
     from yahbah.workflows.activities.db_ops import check_duplicate_activity
@@ -130,6 +156,7 @@ async def test_post_jobs_refuses_a_possibly_applied_posting(db, runtime_settings
     url = "https://jobs.harness.example/acme/123"
     posting = await db.seed_posting(url)
     attempted = await db.seed_run(posting, status="FAILED", submit_attempted_at=NOW)
+    await db.seed_profile()
     temporal = FakeTemporal()
     async with api_client(temporal) as client:
         resp = await client.post("/jobs", json={"job_url": url})

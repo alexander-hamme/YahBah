@@ -6,6 +6,8 @@ import base64
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -58,6 +60,7 @@ async def test_adding_a_possibly_applied_job_to_the_queue_is_refused(db, attempt
 
 async def test_promoting_a_possibly_applied_job_is_refused(db, attempted, scheduled_api) -> None:
     app, client = scheduled_api
+    await db.seed_profile()  # a promotion of a profile-less user's job is refused before the dedup check
     job = await scheduled_row(db)
     async with client:
         resp = await client.post(f"/scheduled/{job}/promote")
@@ -68,6 +71,7 @@ async def test_promoting_a_possibly_applied_job_is_refused(db, attempted, schedu
 
 async def test_a_promoted_run_is_discovered_and_testing_runs_dont_block_promotion(db, scheduled_api) -> None:
     app, client = scheduled_api
+    await db.seed_profile()
     await db.seed_run(await db.seed_posting(URL), status="COMPLETED", submission_mode="testing")
     job = await scheduled_row(db)
     async with client:
@@ -81,6 +85,7 @@ async def test_a_promoted_run_is_discovered_and_testing_runs_dont_block_promotio
 async def test_the_poller_skips_promoting_a_possibly_applied_job(db, attempted, runtime_settings) -> None:
     from yahbah.gmail import alert_poller
 
+    await db.seed_profile()  # a profile-less user's job is never promoted (ProfileMissing) before the dedup check
     job = await scheduled_row(db)
     temporal = FakeTemporal()
     assert await alert_poller._promote_ready_jobs(temporal, {}) == 0
@@ -114,11 +119,16 @@ async def test_the_poller_does_not_queue_a_possibly_applied_job_again(db, attemp
     html = base64.urlsafe_b64encode(f'<a href="{URL}">Engineer</a>'.encode()).decode()
     gmail = _Gmail({"id": "m1", "internalDate": str(int(time.time() * 1000)), "payload": {
         "mimeType": "text/html", "body": {"data": html},
-        "headers": [{"name": "From", "value": "Alerts <alerts@jobright.ai>"}, {"name": "Subject", "value": "Jobs"}]}})
+        "headers": [{"name": "From", "value": "Alerts <alerts@jobright.ai>"}, {"name": "Subject", "value": "Jobs"},
+                    {"name": "To", "value": "me+alerts@harness.example"}]}})
+    user = SimpleNamespace(id=await db.default_user_id(), slug="default", created_at=NOW,
+                           alert_emails=["me@harness.example"])
+    context = alert_poller.UserContext(personal_path=Path("personal.yaml"), profile_text="profile", min_score=0,
+                                       delay_hours=24)
 
     queued = await alert_poller._process_message(
-        gmail, "m1", sender_patterns=["*@jobright.ai"], profile_text="profile", alert_label_id="Label_1",
-        auto_archive=False, min_score=0, delay_hours=24, max_age_days=14)
+        gmail, "m1", sender_patterns=["*@jobright.ai"], alert_label_id="Label_1", auto_archive=False,
+        max_age_days=14, users=[user], user_context={user.id: context})
     assert queued == 0
     assert await db.fetchall("SELECT id FROM scheduled_job") == []
     assert gmail.labelled == ["m1"]  # the alert itself is still processed

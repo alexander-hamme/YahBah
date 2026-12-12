@@ -11,7 +11,7 @@ import yaml
 
 from harness.llm import (asked_ids, compose_all, composed, interpret_all, interpretation, prompt_section,
                          reselect_all, verify_all)
-from harness.profile import applicant
+from harness.profile import applicant, personal_file
 from yahbah.llm import answers
 from yahbah.llm.answers import AnswerEngine, JobContext, NeedsAnswer, ProposedAnswer
 from yahbah.llm.client import LLMError, LLMOutputTruncated, OllamaClient
@@ -29,7 +29,7 @@ def field(key: str, label: str, ftype: str = "text", options=None, required: boo
 
 @pytest.fixture
 def catalog(applicant_facts):
-    return load_facts(applicant())
+    return load_facts(applicant(), personal_file())
 
 
 def steps(plan) -> list[str]:
@@ -56,7 +56,7 @@ def script(llm, *, interpret=None, compose=None, verify=None, reselect=None) -> 
 async def test_autofill_tokens_are_answered_in_code_without_a_model(llm, applicant_facts) -> None:
     fields = [field("1", "First name", autocomplete="given-name"), field("2", "Email", "email", autocomplete="email"),
               field("3", "Phone", "tel", autocomplete="tel")]
-    plan = await AnswerEngine().plan(fields, JOB, load_facts(applicant(), account_email="jane+r1@example.test"))
+    plan = await AnswerEngine().plan(fields, JOB, load_facts(applicant(), personal_file(), account_email="jane+r1@example.test"))
     assert [(m.source, m.value, m.basis, m.generated) for m in plan.mappings] == [
         ("autofill", "Jane", ["profile.first_name"], False),
         ("autofill", "jane+r1@example.test", ["profile.email"], False),
@@ -532,6 +532,17 @@ async def test_nothing_reselected_is_final_missing_fact_without_recompose(llm, c
     assert yaml.safe_load(plan.blocking[0].fact_template)[0]["id"] == "scripted"  # slug of the scripted intent
 
 
+async def test_an_unresolved_field_carries_its_options(llm, catalog) -> None:
+    script(llm, interpret=interpret_all(),
+           compose=lambda fid, row: composed(fid, None, status="missing_fact", reason="no office fact"),
+           reselect=reselect_all({}))
+    plan = await AnswerEngine().plan([field("1", "Which office?", "select", ["Berlin", "Toronto", "Remote"])],
+                                     JOB, catalog)
+    [u] = plan.blocking
+    assert u.options == ["Berlin", "Toronto", "Remote"]
+    assert plan.to_artifact("map_answers", None)["unresolved"][0]["options"] == ["Berlin", "Toronto", "Remote"]
+
+
 CITED_UNSHOWN = ("The facts you cited without having been shown them are now shown in full; cite a fact only if "
                  "its content supports the answer.")
 
@@ -630,7 +641,7 @@ async def test_quotes_and_absences_reach_the_verifier_but_never_the_artifact(llm
     applicant_facts.add({"id": "employment_history_complete", "kind": "employment_history_complete",
                          "data_type": "boolean", "value": True,
                          "description": "The profile's work_experience lists every employer the applicant has had"})
-    catalog = load_facts(applicant())
+    catalog = load_facts(applicant(), personal_file())
     work = "profile.work_experience[0]"
     # The labels don't contain the quoted or absent words, so the artifact can be searched for them.
     answers_by_field = {

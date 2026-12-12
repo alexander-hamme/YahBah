@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
@@ -19,8 +19,9 @@ from yahbah.config import (
     settings,
     validate_runtime_setting,
 )
+from yahbah.api.deps import current_slug
 from yahbah.api.errors import api_error
-from yahbah.api.routes import applications, jobs, runs, scheduled
+from yahbah.api.routes import applications, facts, jobs, profile, runs, scheduled, users
 
 
 @asynccontextmanager
@@ -94,9 +95,12 @@ async def _invalid_request(request: Request, exc: RequestValidationError) -> JSO
 
 
 app.include_router(applications.router, prefix="/applications", tags=["applications"])
+app.include_router(facts.router, prefix="/facts", tags=["facts"])
+app.include_router(profile.router, prefix="/profile", tags=["profile"])
 app.include_router(jobs.router, prefix="/jobs", tags=["jobs"])
 app.include_router(runs.router, prefix="/runs", tags=["runs"])
 app.include_router(scheduled.router, prefix="/scheduled", tags=["scheduled"])
+app.include_router(users.router, prefix="/users", tags=["users"])
 
 
 @app.get("/health")
@@ -106,15 +110,16 @@ async def health() -> dict:
 
 # ── Runtime settings (contract §3, §8) ────────────────────────────────────
 
-async def _effective_settings() -> dict:
-    """The settings as runs use them (submission_mode fails closed to review), known keys only."""
-    effective = await get_effective_runtime_settings()
-    return {key: value for key, value in effective.items() if key in RUNTIME_SETTINGS}
+async def _effective_settings(slug: str) -> dict:
+    """The active user's settings as runs use them (submission_mode fails closed to review) with the global
+    ones, known keys only, and `active_user` (the active slug)."""
+    effective = await get_effective_runtime_settings(slug)
+    return {**{key: value for key, value in effective.items() if key in RUNTIME_SETTINGS}, "active_user": slug}
 
 
 @app.get("/settings")
-async def get_settings() -> dict:
-    return await _effective_settings()
+async def get_settings(slug: str = Depends(current_slug)) -> dict:
+    return await _effective_settings(slug)
 
 
 class _SettingUpdate(BaseModel):
@@ -122,17 +127,20 @@ class _SettingUpdate(BaseModel):
 
 
 @app.put("/settings/{key}")
-async def update_setting(key: str, body: _SettingUpdate) -> dict:
+async def update_setting(key: str, body: _SettingUpdate, slug: str = Depends(current_slug)) -> dict:
     """Validated by config.validate_runtime_setting(); returns the effective settings after the write.
+    A per-user key (config.USER_SETTINGS) is written for the active user, any other globally.
     submission_mode and review_window_hours are snapshotted per run, so a change affects new runs only."""
     if key not in RUNTIME_SETTINGS:
         raise api_error(404, "unknown_setting", f"There is no runtime setting {key!r}.")
+    if key == "active_user":  # switching checks the user exists
+        raise api_error(422, "invalid_setting", "active_user is set with PUT /users/active.")
     try:
         value = validate_runtime_setting(key, body.value)
     except ValueError as exc:
         raise api_error(422, "invalid_setting", f"{exc}.") from None
-    await set_runtime_setting(key, value)
-    return await _effective_settings()
+    await set_runtime_setting(key, value, user=slug)
+    return await _effective_settings(slug)
 
 
 @app.post("/gmail/poll")

@@ -8,12 +8,14 @@ set positional-arguments
 default:
     @just --list
 
-# Install Python and frontend deps, create the Temporal state dir, apply migrations
+# Install Python and frontend deps, create the Temporal state dir, apply migrations, and move a legacy
+# config/personal.yaml to the default user's config/users/default/personal.yaml
 setup:
     uv sync
     cd frontend && npm install
     mkdir -p ~/.temporal
     uv run alembic upgrade head
+    [ -f config/personal.yaml ] && [ ! -e config/users/default/personal.yaml ] && mkdir -p config/users/default && mv config/personal.yaml config/users/default/personal.yaml || true
 
 # Run Temporal, API, worker and dashboard in one TUI (Postgres and Ollama must already be running)
 dev:
@@ -55,9 +57,9 @@ check: test web-check
 pipeline url *flags:
     uv run python scripts/run_pipeline.py "$@"
 
-# Seed the applicant profile from config/personal.yaml
-seed-profile:
-    uv run python scripts/seed_profile.py
+# Seed a user's profile row from config/users/<slug>/personal.yaml (default: the active user; --user SLUG)
+seed-profile *args:
+    uv run python scripts/seed_profile.py "$@"
 
 # One-time Gmail OAuth flow
 gmail-auth:

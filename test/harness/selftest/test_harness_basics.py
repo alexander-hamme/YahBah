@@ -27,7 +27,7 @@ def test_the_app_database_is_unreachable_by_default() -> None:
 def test_artifacts_and_personal_data_are_redirected() -> None:
     from yahbah.config import settings
     assert str(env.SESSION_DIR) in settings.artifacts_dir
-    assert str(env.SESSION_DIR) in settings.personal_path
+    assert str(env.SESSION_DIR) in settings.users_dir
     assert os.environ["BROWSER_USE_VERSION_CHECK"] == "false"
 
 

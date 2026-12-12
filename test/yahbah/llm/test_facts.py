@@ -3,15 +3,15 @@ out, profile facts built in code. Synthetic data only (harness.profile)."""
 import pytest
 import yaml
 
-from harness.profile import SYNTHETIC_FACTS, WORK_EXPERIENCE, applicant
-from yahbah.config import load_prompts_config
+from harness.profile import SYNTHETIC_FACTS, WORK_EXPERIENCE, applicant, personal_file
+from yahbah.config import load_personal_config
 from yahbah.llm.facts import Fact, FactsConfigError, is_placeholder, load_facts, yaml_fact_value
 
 
 def write_raw(applicant_facts, text: str) -> None:
     """personal.yaml exactly as written by hand (YAML 1.1 typing included)."""
     applicant_facts.path.write_text(text)
-    load_prompts_config.cache_clear()
+    load_personal_config.cache_clear()
 
 
 def fact(**kw) -> dict:
@@ -35,7 +35,7 @@ facts:
   - {id: langs, kind: languages, data_type: list, value: [English, German], description: d}
   - {id: notice, kind: availability, data_type: relative_availability, value: "2 weeks", description: d}
 """)
-    values = {i: f.value for i, f in load_facts(applicant()).facts.items() if not i.startswith("profile.")}
+    values = {i: f.value for i, f in load_facts(applicant(), personal_file()).facts.items() if not i.startswith("profile.")}
     assert values == {"relocate_text": "Yes", "years_text": "6", "start_text": "2026-01-15", "auth": False,
                       "auth_bool": True, "years": 6, "gpa": 3.5, "start": "2026-01-15", "start_str": "2026-02-01",
                       "langs": ["English", "German"], "notice": "2 weeks"}
@@ -66,7 +66,7 @@ def test_validation_errors_name_index_and_field_without_values(applicant_facts) 
         {"id": "ok", "kind": "k", "value": secret, "description": "d"},
     ])
     with pytest.raises(FactsConfigError) as exc:
-        load_facts(applicant())
+        load_facts(applicant(), personal_file())
     message = str(exc.value)
     assert secret not in message
     for where in ("facts[1].id", "facts[2].value", "facts[3].jurisdiction", "facts[4].source", "facts[5].description",
@@ -77,11 +77,11 @@ def test_validation_errors_name_index_and_field_without_values(applicant_facts) 
 
 def test_a_missing_or_empty_facts_list_is_valid(applicant_facts) -> None:
     write_raw(applicant_facts, "profile: {}\n")
-    assert load_prompts_config()["facts"] == []
-    catalog = load_facts(applicant())
+    assert load_personal_config(personal_file())["facts"] == []
+    catalog = load_facts(applicant(), personal_file())
     assert all(i.startswith("profile.") for i in catalog.facts) and catalog.placeholders == ()
     write_raw(applicant_facts, "facts:\n")
-    assert load_prompts_config()["facts"] == []
+    assert load_personal_config(personal_file())["facts"] == []
 
 
 # ── Placeholders ──────────────────────────────────────────────────────────────
@@ -104,7 +104,7 @@ def test_real_values_are_not_placeholders(value) -> None:
 def test_placeholder_facts_are_left_out_and_reported(applicant_facts) -> None:
     applicant_facts.add({"id": "clearance", "kind": "security_clearance", "value": "<fill in>", "description": "d"})
     applicant_facts.add({"id": "notice", "kind": "availability", "value": "TBD", "description": "d"})
-    catalog = load_facts(applicant())
+    catalog = load_facts(applicant(), personal_file())
     assert catalog.placeholders == ("clearance", "notice")
     assert "clearance" not in catalog.facts and "notice" not in catalog.facts
     assert "residence" in catalog.facts
@@ -113,7 +113,7 @@ def test_placeholder_facts_are_left_out_and_reported(applicant_facts) -> None:
 # ── Profile facts ─────────────────────────────────────────────────────────────
 
 def test_profile_facts_follow_yaml_facts_and_the_alias_is_the_email(applicant_facts) -> None:
-    catalog = load_facts(applicant(), account_email="jane+run7@example.test")
+    catalog = load_facts(applicant(), personal_file(), account_email="jane+run7@example.test")
     ids = list(catalog.facts)
     assert ids[:len(SYNTHETIC_FACTS)] == [f["id"] for f in SYNTHETIC_FACTS]
     assert ids[len(SYNTHETIC_FACTS):] == [
@@ -133,19 +133,19 @@ def test_profile_facts_follow_yaml_facts_and_the_alias_is_the_email(applicant_fa
     edu = f["profile.education[0]"]
     assert edu.value == "Bachelor of Science in Computer Science, Example State University (2013-2017)"
     assert edu.description == "Education: Bachelor of Science in Computer Science, Example State University"
-    assert load_facts(applicant()).facts["profile.email"].value == "jane.doe@example.test"
+    assert load_facts(applicant(), personal_file()).facts["profile.email"].value == "jane.doe@example.test"
 
 
 def test_hidden_work_experience_is_not_a_fact(applicant_facts) -> None:
     hidden = [{**WORK_EXPERIENCE[0], "use_in_custom_prompts": False}]
-    facts = load_facts(applicant(work_experience=hidden)).facts
+    facts = load_facts(applicant(work_experience=hidden), personal_file()).facts
     assert not any(i.startswith("profile.work_experience") for i in facts) and "profile.education[0]" in facts
 
 
 # ── Catalog views ─────────────────────────────────────────────────────────────
 
 def test_compact_has_no_values_blocks_do(applicant_facts) -> None:
-    catalog = load_facts(applicant())
+    catalog = load_facts(applicant(), personal_file())
     compact = catalog.compact(["residence"])
     assert compact == [{"id": "residence", "kind": "residence", "data_type": "text",
                         "description": "Where the applicant currently lives", "aliases": [], "examples": [],
@@ -159,33 +159,33 @@ def test_compact_has_no_values_blocks_do(applicant_facts) -> None:
 
 
 def test_yaml_fact_value_reads_the_first_fact_of_a_kind(applicant_facts) -> None:
-    assert yaml_fact_value("salary_expectation") == "Open to discussion"
-    assert yaml_fact_value("name") is None  # profile facts don't count
+    assert yaml_fact_value("salary_expectation", personal_file()) == "Open to discussion"
+    assert yaml_fact_value("name", personal_file()) is None  # profile facts don't count
     applicant_facts.add({"id": "x", "kind": "k", "value": "v"})  # no description: invalid
-    assert yaml_fact_value("salary_expectation") is None
+    assert yaml_fact_value("salary_expectation", personal_file()) is None
 
 
 def test_an_edited_fact_applies_to_the_next_load(applicant_facts) -> None:
     applicant_facts.set_value("residence", "Denver, CO, United States")
-    assert load_facts(applicant()).facts["residence"].value == "Denver, CO, United States"
+    assert load_facts(applicant(), personal_file()).facts["residence"].value == "Denver, CO, United States"
     applicant_facts.remove("residence")
-    assert "residence" not in load_facts(applicant()).facts
+    assert "residence" not in load_facts(applicant(), personal_file()).facts
 
 
 def test_a_leftover_known_answers_map_fails_loudly_with_the_migration_steps(applicant_facts) -> None:
     write_raw(applicant_facts, yaml.safe_dump({"known_answers": {"work_authorization": "Yes"},
                                                "facts": SYNTHETIC_FACTS}))
     with pytest.raises(FactsConfigError) as exc:
-        load_facts(applicant())
+        load_facts(applicant(), personal_file())
     assert "scripts/migrate_known_answers.py" in str(exc.value) and "Yes" not in str(exc.value)
-    assert "known_answers" not in load_prompts_config()  # the old map is never read
+    assert "known_answers" not in load_personal_config(personal_file())  # the old map is never read
 
 
 def test_the_example_personal_yaml_is_a_valid_fact_list(applicant_facts) -> None:
     from harness.env import REPO
 
     write_raw(applicant_facts, (REPO / "config" / "personal.example.yaml").read_text())
-    catalog = load_facts(applicant())
+    catalog = load_facts(applicant(), personal_file())
     assert {"availability_notice", "relocation", "work_authorization_us"} <= set(catalog.facts)
     assert set(catalog.placeholders) == {"residence", "postal_code"}  # the example's own dummy values
     assert catalog.facts["availability_notice"].data_type == "relative_availability"

@@ -47,6 +47,9 @@ export function NavLinks() {
       <Link href="/scheduled" className={linkClass(pathname.startsWith("/scheduled"))}>
         Scheduled
       </Link>
+      <Link href="/profile" className={linkClass(pathname.startsWith("/profile"))}>
+        Profile
+      </Link>
     </nav>
   );
 }

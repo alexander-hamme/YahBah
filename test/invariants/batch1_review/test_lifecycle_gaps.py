@@ -67,7 +67,7 @@ async def test_a_possibly_submitted_failure_ends_submit_uncertain_even_unrecorde
     row = await db.run(run_id)
     assert (row["status"], row["failure_reason"]) == ("SUBMIT_UNCERTAIN", "possibly_submitted")
     async with db.session() as session:
-        assert await possibly_applied(session, row["job_posting_id"]) is not None
+        assert await possibly_applied(session, row["user_id"], row["job_posting_id"]) is not None
 
 
 async def test_possibly_submitted_recorded_by_the_activity_ends_submit_uncertain(workflows, db,
@@ -140,6 +140,7 @@ async def test_post_jobs_refuses_a_url_that_was_applied_to_under_another_posting
     via_aggregator = await db.seed_posting("https://jobs.harness.example/aggregator/acme-7", canonical_url=direct)
     applied = await db.seed_run(via_aggregator, status="COMPLETED", submission_mode="review",
                                 submit_attempted_at=NOW, completed_at=NOW)
+    await db.seed_profile()
     temporal = FakeTemporal()
     async with api_client(temporal) as client:
         resp = await client.post("/jobs", json={"job_url": direct})

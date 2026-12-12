@@ -3,7 +3,7 @@
 import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { CircleHelp, Eye, Loader2, RotateCw, Trash2, XCircle, type LucideIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { modeLabel } from "@/components/submission-mode-control";
@@ -23,10 +23,29 @@ interface ActionSpec {
   danger: boolean;
 }
 
-function invalidateRunQueries(queryClient: ReturnType<typeof useQueryClient>, runId: string) {
+function invalidateRunQueries(queryClient: QueryClient, runId: string) {
   queryClient.invalidateQueries({ queryKey: ["applications"] });
   queryClient.invalidateQueries({ queryKey: ["application-stats"] });
   queryClient.invalidateQueries({ queryKey: ["run", runId] });
+}
+
+/** The retry confirmation: a retry starts a new run in the current submission mode. */
+export function useRetryPrompt(): string {
+  const { data: settings, isError: settingsUnknown } = useRuntimeSettings();
+  const mode = settingsUnknown ? "an unknown mode" : `${modeLabel(settings?.submission_mode)} mode`;
+  return `Start a new run in ${mode}?`;
+}
+
+/** The part of Next's router retryStarted needs. */
+export interface RunNavigator {
+  push(href: string): void;
+}
+
+/** After POST /runs/{id}/retry: refresh the run lists and open the new run. */
+export function retryStarted(queryClient: QueryClient, router: RunNavigator, runId: string, newRunId: string) {
+  invalidateRunQueries(queryClient, runId);
+  toast.success("Retry started", "It runs as a new application; this one stays as it was.");
+  router.push(`/applications/${newRunId}`);
 }
 
 /**
@@ -45,10 +64,9 @@ export function RunActions({
 }) {
   const queryClient = useQueryClient();
   const router = useRouter();
-  const { data: settings, isError: settingsUnknown } = useRuntimeSettings();
+  const retryPrompt = useRetryPrompt();
   const [confirming, setConfirming] = useState<DirectAction | null>(null);
 
-  const retryMode = settingsUnknown ? "an unknown mode" : `${modeLabel(settings?.submission_mode)} mode`;
   const specs: Record<DirectAction, ActionSpec> = {
     cancel: {
       label: "Cancel",
@@ -60,7 +78,7 @@ export function RunActions({
     retry: {
       label: "Retry",
       icon: RotateCw,
-      confirm: `Start a new run in ${retryMode}?`,
+      confirm: retryPrompt,
       confirmLabel: "Start new run",
       danger: false,
     },
@@ -82,11 +100,12 @@ export function RunActions({
     meta: { errorTitle: "The action failed" },
     onSuccess: (response, action) => {
       setConfirming(null);
-      invalidateRunQueries(queryClient, runId);
       if (action === "retry" && response.run_id) {
-        toast.success("Retry started", "It runs as a new application; this one stays as it was.");
-        router.push(`/applications/${response.run_id}`);
-      } else if (action === "cancel") {
+        retryStarted(queryClient, router, runId, response.run_id);
+        return;
+      }
+      invalidateRunQueries(queryClient, runId);
+      if (action === "cancel") {
         toast.info("Cancel requested", "The run stops at its next safe point.");
       } else if (action === "delete") {
         toast.success("Run deleted");

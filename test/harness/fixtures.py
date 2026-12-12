@@ -5,10 +5,13 @@
   browser           (module)   headless browser-use session that can only reach localhost [browser]
   llm               (test)     ScriptedLLM installed on OllamaClient (harness.llm)
   agent_llm         (test)     AgentScript installed as every browser-use chat model (harness.agent)
-  applicant_facts   (test)     the synthetic applicant's personal.yaml; .set_facts/.set_value/.add/.remove facts
-  runtime_settings  (test)     config/settings.yaml redirected to a temp file; .set(key=value)
+  applicant_facts   (test)     the default user's personal.yaml (synthetic applicant) in a temp users_dir;
+                               .path, .set_facts/.set_value/.add/.remove facts
+  runtime_settings  (test)     config/settings.yaml and the default user's settings.yaml redirected to temp
+                               files (same temp users_dir); .set(key=value) writes USER_SETTINGS keys to the user file
   pg_database       (session)  the disposable yahbah_test_<hex> database; skips if Postgres is down
-  db                (test)     TestDB on it, tables truncated, AsyncSessionLocal patched [db]
+  db                (test)     TestDB on it, tables truncated, the "default" user seeded (as migration 0021 does),
+                               AsyncSessionLocal patched [db]
   temporal_env      (module)   Temporal dev server (harness.temporal) [temporal]
   workflows         (test)     stubs + the real worker + run helpers [temporal, db]
   activity_env      (test)     activity_env(workflow_id=..., attempt=...) -> temporalio ActivityEnvironment
@@ -34,7 +37,7 @@ from harness.server import FixtureServer
 
 __all__ = ["fixture_server", "pages", "browser", "llm", "agent_llm", "applicant_facts", "runtime_settings",
            "pg_database", "db", "temporal_env", "workflows", "activity_env",
-           "_fresh_server_events", "_live_llm_gate"]  # (autouse fixtures: `import *` would skip _names)
+           "_fresh_server_events", "_live_llm_gate", "_session_settings"]  # (autouse: `import *` skips _names)
 
 # Modules that bind AsyncSessionLocal at import; imported before patching so all of them get patched.
 _SESSION_USERS = ("yahbah.workflows.activities.db_ops", "yahbah.workflows.activities.browser",
@@ -127,15 +130,35 @@ def _live_llm_gate(request):
 
 # ── configuration ─────────────────────────────────────────────────────────────
 
+@pytest.fixture(autouse=True)
+def _session_settings(monkeypatch):
+    """config/settings.yaml -> a per-session temp file, so no test reads or writes the real one (its
+    `active_user` would pick the user every route works for). runtime_settings narrows it to the test."""
+    import yahbah.config as config
+
+    monkeypatch.setattr(config, "_SETTINGS_PATH", env.SESSION_DIR / "settings.yaml")
+
+
+def _users_dir(tmp_path: Path, monkeypatch) -> Path:
+    """A per-test users_dir holding the default user's synthetic personal.yaml (written once)."""
+    from yahbah.config import DEFAULT_USER_SLUG, personal_path, settings
+
+    users = tmp_path / "users"
+    monkeypatch.setattr(settings, "users_dir", str(users))
+    if not personal_path(DEFAULT_USER_SLUG).exists():
+        profile.write_personal(personal_path(DEFAULT_USER_SLUG))
+    return users
+
+
 class ApplicantFacts:
-    """The synthetic applicant's personal.yaml (facts:, read by the answer engine). Every change rewrites the
+    """The default user's personal.yaml (facts:, read by the answer engine). Every change rewrites the
     file and drops the cached config."""
 
-    def __init__(self, path: Path, monkeypatch) -> None:
-        from yahbah.config import load_prompts_config, settings
+    def __init__(self, users_dir: Path) -> None:
+        from yahbah.config import DEFAULT_USER_SLUG, load_personal_config, personal_path
 
-        self.path, self._clear = path, load_prompts_config.cache_clear
-        monkeypatch.setattr(settings, "personal_path", str(path))
+        self.users_dir, self._clear = users_dir, load_personal_config.cache_clear
+        self.path = personal_path(DEFAULT_USER_SLUG)
         self.facts = copy.deepcopy(profile.SYNTHETIC_FACTS)
         self._write()
 
@@ -165,19 +188,19 @@ class ApplicantFacts:
 
 @pytest.fixture
 def applicant_facts(tmp_path, monkeypatch):
-    facts = ApplicantFacts(tmp_path / "personal.yaml", monkeypatch)
+    facts = ApplicantFacts(_users_dir(tmp_path, monkeypatch))
     yield facts
-    facts._clear()  # monkeypatch restores the session's synthetic file; drop the cached copy
+    facts._clear()  # monkeypatch restores the session's users_dir; drop the cached copy
 
 
 class RuntimeSettings:
-    """config/settings.yaml for the test."""
+    """config/settings.yaml (global keys) and the default user's settings.yaml (USER_SETTINGS) for the test."""
 
     DEFAULTS = {"submission_mode": "testing", "review_window_hours": 48,
                 "job_alert_polling_enabled": False, "gmail_status_polling_enabled": False}
 
-    def __init__(self, path: Path) -> None:
-        self.path = path
+    def __init__(self, path: Path, user_path: Path) -> None:
+        self.path, self.user_path = path, user_path
         self.values: dict = {}
         self.set(**self.DEFAULTS)
 
@@ -191,16 +214,23 @@ class RuntimeSettings:
         self._write()
 
     def _write(self) -> None:
-        self.path.write_text(yaml.safe_dump(dict(self.values), sort_keys=False))
+        from yahbah.config import USER_SETTINGS
+
+        self.user_path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(yaml.safe_dump({k: v for k, v in self.values.items() if k not in USER_SETTINGS},
+                                            sort_keys=False))
+        self.user_path.write_text(yaml.safe_dump({k: v for k, v in self.values.items() if k in USER_SETTINGS},
+                                                 sort_keys=False))
 
 
 @pytest.fixture
 def runtime_settings(tmp_path, monkeypatch):
     import yahbah.config as config
 
+    _users_dir(tmp_path, monkeypatch)
     path = tmp_path / "settings.yaml"
     monkeypatch.setattr(config, "_SETTINGS_PATH", path)
-    return RuntimeSettings(path)
+    return RuntimeSettings(path, config.user_settings_path(config.DEFAULT_USER_SLUG))
 
 
 # ── database ──────────────────────────────────────────────────────────────────
@@ -232,6 +262,7 @@ def point_sessions_at(test_db: dbh.TestDB, monkeypatch) -> None:
 async def db(pg_database, monkeypatch):
     test_db = dbh.TestDB(pg_database)
     await test_db.truncate()
+    await test_db.seed_user()  # the "default" user, as migration 0021 leaves it (the active user when none is set)
     point_sessions_at(test_db, monkeypatch)
     yield test_db
     await test_db.dispose()

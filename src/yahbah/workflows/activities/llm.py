@@ -16,7 +16,8 @@ from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from yahbah.agent.session import artifact_path
-from yahbah.config import load_prompts_config
+from yahbah.config import load_personal_config, load_prompts_config
+from yahbah.db.profile import load_applicant
 from yahbah.llm.answers import AnswerEngine, AnswerPlan, JobContext, NeedsAnswer
 from yahbah.llm.client import OllamaClient
 from yahbah.llm.cover_letter import CoverLetterGenerator
@@ -39,9 +40,6 @@ from yahbah.schemas import (
 )
 from yahbah.workflows.activities.db_ops import fenced_update, persist_artifact_activity
 from yahbah.workflows.activities.heartbeat import heartbeating
-from yahbah.db.session import AsyncSessionLocal
-from yahbah.db.models import ApplicantProfile
-from sqlalchemy import select
 
 
 # _FONT_PATH = Path(__file__).resolve().parents[4] / "files" / "SNPro-VariableFont_wght.ttf"
@@ -53,14 +51,6 @@ from sqlalchemy import select
 _FONT_PATH = Path(__file__).resolve().parents[4] / "files" / "CrimsonText-Regular.ttf"
 _FONT_NAME = "CrimsonText"
 
-async def _load_profile() -> ApplicantProfile:
-    async with AsyncSessionLocal() as session:
-        result = await session.execute(select(ApplicantProfile).limit(1))
-        profile = result.scalar_one_or_none()
-        if profile is None:
-            raise RuntimeError("No ApplicantProfile found. Run scripts/seed_profile.py first.")
-        return profile
-
 
 def field_from_row(row: dict) -> FormField:
     """A FormField from a schema-field row (agent/fill.py's rows: `type`, not `field_type`)."""
@@ -70,10 +60,10 @@ def field_from_row(row: dict) -> FormField:
                      description=row.get("description") or "", section=row.get("section") or "")
 
 
-def load_catalog(profile, account_email: str | None) -> FactCatalog:
+def load_catalog(profile, personal_path: Path, account_email: str | None) -> FactCatalog:
     """The run's fact catalog; an invalid or unmigrated personal.yaml fails the run without retries."""
     try:
-        return load_facts(profile, account_email=account_email)
+        return load_facts(profile, personal_path, account_email=account_email)
     except FactsConfigError as exc:
         raise ApplicationError(str(exc), type="internal_error", non_retryable=True) from exc
 
@@ -100,8 +90,10 @@ def needs_answer_error(exc: NeedsAnswer) -> ApplicationError:
 @heartbeating
 async def map_answers_activity(input_: MapAnswersInput) -> MapAnswersOutput:
     use_run_log_dir(input_.run_id)
-    profile = await _load_profile()
-    catalog = load_catalog(profile, input_.account_email)  # profile.email is the run's alias
+    applicant = await load_applicant(input_.run_id)
+    profile = applicant.profile
+    # profile.email is replaced by the run's alias
+    catalog = load_catalog(profile, applicant.personal_path, input_.account_email)
     fields = [FormField(**f) for f in input_.form_schema_dict.get("fields", [])]
 
     plan = await AnswerEngine().plan(fields, job_context(input_), catalog)
@@ -117,7 +109,7 @@ async def map_answers_activity(input_: MapAnswersInput) -> MapAnswersOutput:
     match_score, match_rationale = None, None
     try:
         match_score, match_rationale = await compute_match_score(
-            profile_text(profile, contact=False), input_.job_description
+            profile_text(profile, contact=False), input_.job_description, personal_path=applicant.personal_path
         )
         activity.logger.info(
             f"[match] Score: {match_score}% — {match_rationale}"
@@ -141,8 +133,8 @@ async def map_new_fields_activity(input_: MapNewFieldsInput) -> MapAnswersOutput
     Their rows (fill-evidence shape, nothing written yet) are saved as the `new_fields` artifact of
     the review round they go to; the approved mappings are the engine's prior answers."""
     use_run_log_dir(input_.run_id)
-    profile = await _load_profile()
-    catalog = load_catalog(profile, input_.account_email)
+    applicant = await load_applicant(input_.run_id)
+    catalog = load_catalog(applicant.profile, applicant.personal_path, input_.account_email)
     fields = [field_from_row(f) for f in input_.fields]
     plan = await AnswerEngine().plan(fields, job_context(input_), catalog,
                                      prior=input_.approved_mappings)
@@ -183,11 +175,13 @@ def _text_to_pdf(text: str, path: str) -> None:
 @activity.defn
 async def generate_cover_letter_activity(input: CoverLetterInput) -> CoverLetterOutput:
     use_run_log_dir(input.run_id)
-    profile = await _load_profile()
+    applicant = await load_applicant(input.run_id)
     generator = CoverLetterGenerator()
-    cover_letter_text = await generator.generate(input.job_description, profile)
+    cover_letter_text = await generator.generate(input.job_description, applicant.profile,
+                                                 personal_path=applicant.personal_path)
 
-    cl_filename = load_prompts_config().get("profile", {}).get("cover_letter_filename", "cover_letter.pdf")
+    cl_filename = (load_personal_config(applicant.personal_path).get("profile", {})
+                   .get("cover_letter_filename", "cover_letter.pdf"))
     cover_letter_path = artifact_path(input.run_id, cl_filename)
     _text_to_pdf(cover_letter_text, cover_letter_path)
 

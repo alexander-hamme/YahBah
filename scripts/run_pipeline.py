@@ -7,10 +7,11 @@ Run the agentic pipeline on one job URL without Temporal or a run record — for
   uv run python scripts/run_pipeline.py <job-url> --headed --keep-open # watch it, leave the browser open
   uv run python scripts/run_pipeline.py <job-url> --headed-fallback    # a page walled off headless: retry it headed
   uv run python scripts/run_pipeline.py <job-url> --submit             # really submit (gated + verified)
+  uv run python scripts/run_pipeline.py <job-url> --user SLUG          # as another user (default: the active one)
 
-Never submits without --submit. Uses the applicant profile from the DB (read-only), the facts in
-config/personal.yaml and the profile's real email (no per-run alias). Artifacts (answer_plan*.json
-included) and LLM logs: artifacts/debug-<timestamp>/.
+Never submits without --submit. Uses the user's applicant profile from the DB (read-only), the facts and
+cover-letter prompt in their config/users/<slug>/personal.yaml and the profile's real email (no per-run
+alias). Artifacts (answer_plan*.json included) and LLM logs: artifacts/debug-<timestamp>/.
 """
 import argparse
 import asyncio
@@ -19,7 +20,6 @@ import time
 from dataclasses import asdict
 
 import yahbah.agent  # noqa: F401  (sets browser-use env vars before it is imported)
-from sqlalchemy import select
 
 from yahbah.agent.boards import detect_board, record_observation
 from yahbah.agent.discover import StageFailed, Trace, discover, map_form
@@ -27,9 +27,10 @@ from yahbah.agent.fill import FillContext, fill_form, read_values, submitted_val
 from yahbah.agent.session import SessionRegistry, artifact_path
 from yahbah.agent.submit import submit_and_verify
 from yahbah.agent.tools import run_js
-from yahbah.config import settings
-from yahbah.db.models import ApplicantProfile
+from yahbah.config import get_active_user_slug, personal_path, settings
+from yahbah.db.profile import get_profile
 from yahbah.db.session import AsyncSessionLocal
+from yahbah.db.users import get_user_by_slug
 from yahbah.llm.answers import AnswerEngine, AnswerPlan, JobContext, NeedsAnswer
 from yahbah.llm.client import OllamaClient
 from yahbah.llm.cover_letter import CoverLetterGenerator
@@ -54,7 +55,16 @@ async def main() -> None:
     ap.add_argument("--keep-open", action="store_true", help="leave the browser open at the end")
     ap.add_argument("--headed-fallback", action="store_true",
                     help="reopen a page that walls off the headless browser once in a headed window (contract §2)")
+    ap.add_argument("--user", help="the user's slug (default: the active user)")
     args = ap.parse_args()
+
+    slug = args.user or await get_active_user_slug()
+    async with AsyncSessionLocal() as db:
+        user = await get_user_by_slug(db, slug)
+        profile = user and await get_profile(db, user.id)
+    if profile is None:
+        raise SystemExit(f"user {slug!r} has no profile: fill in the Profile page (or scripts/seed_profile.py)")
+    personal = personal_path(slug)
 
     if args.headed:
         settings.browser_headless = False
@@ -82,9 +92,7 @@ async def main() -> None:
             print(f"  [{f['key']:>5}] {'*' if f['required'] else ' '} {f['label'][:60]!r:62} {f['type']:9} "
                   f"{f['options'][:4]}{more}")
 
-        async with AsyncSessionLocal() as db:
-            profile = (await db.execute(select(ApplicantProfile).limit(1))).scalar_one()
-        catalog = load_facts(profile)
+        catalog = load_facts(profile, personal)
         description = job.get("description") or ""
         t = time.time()
         offers = await extract_job_offers(OllamaClient("driver"), description)  # same call + checks as the workflow
@@ -105,7 +113,8 @@ async def main() -> None:
         cover_text = None
         if args.cover_letter:
             t = time.time()
-            cover_text = await CoverLetterGenerator().generate(job.get("description") or "", profile)
+            cover_text = await CoverLetterGenerator().generate(job.get("description") or "", profile,
+                                                               personal_path=personal)
             files["cover_letter"] = artifact_path(run_id, "cover_letter.pdf")
             _text_to_pdf(cover_text, files["cover_letter"])
             trace.add("cover_letter", "model", t, f"{len(cover_text)} chars")
@@ -125,7 +134,7 @@ async def main() -> None:
             nonlocal fill_plans
             keys = {r["key"] for r in rows}
             new_plan = await AnswerEngine().plan(
-                [field_from_row(r) for r in rows], job_context, load_facts(profile),
+                [field_from_row(r) for r in rows], job_context, load_facts(profile, personal),
                 prior=[m for k, m in ctx.mappings.items() if k not in keys],
                 feedback={r["key"]: r["feedback"] for r in rows if r.get("feedback")})
             fill_plans += 1

@@ -13,6 +13,7 @@ import re
 from dataclasses import dataclass
 from fnmatch import fnmatch
 from html.parser import HTMLParser
+from pathlib import Path
 
 import httpx
 from loguru import logger
@@ -305,23 +306,25 @@ async def fetch_job_description(
 async def score_job(
     profile_text: str,
     job_description: str,
+    *,
+    personal_path: Path,
 ) -> tuple[int, str]:
-    """Score a job using the existing match scoring system.
+    """Score a job for the user whose personal.yaml is personal_path, using the existing match scoring system.
 
     Returns (score, rationale). Raises on failure: the caller decides what an unscored job means
     (alert_poller never admits one).
     """
     from yahbah.llm.match_score import compute_match_score
-    return await compute_match_score(profile_text, job_description)
+    return await compute_match_score(profile_text, job_description, personal_path=personal_path)
 
 
-def build_profile_summary() -> str:
+def build_profile_summary(personal_path: Path) -> str:
     """Build the profile summary text for match scoring.
 
-    Reads from personal.yaml (same source as the application workflow).
+    Reads the user's personal.yaml (personal_path; same source as the application workflow).
     """
-    from yahbah.config import load_prompts_config
-    config = load_prompts_config()
+    from yahbah.config import load_personal_config
+    config = load_personal_config(personal_path)
     profile = config.get("profile", {})
 
     summary = (

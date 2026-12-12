@@ -23,6 +23,7 @@ dependencies = [
     "uvicorn[standard]>=0.34.0",
     "pyyaml>=6.0.3",
     "browser-use==0.13.11",
+    "ruamel-yaml>=0.18.10",
 ]
 
 [build-system]

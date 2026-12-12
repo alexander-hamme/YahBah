@@ -161,7 +161,7 @@ export interface FillEvidenceRow {
   answer: string | null;
   /** autofill | answer | resume | cover_letter | skip; null: not mapped */
   source: string | null;
-  /** Fact ids (`config/personal.yaml` facts, or `profile.<field>`) the answer rests on. */
+  /** Fact ids (personal.yaml facts, or `profile.<field>`) the answer rests on. */
   basis: string[];
   /** Model-written prose (open-ended questions), not a stored fact. */
   generated: boolean;
@@ -184,8 +184,17 @@ export interface UnresolvedQuestion {
   reason: string;
   /** What the applicant should store; "" if n/a. */
   requested_info: string;
-  /** Paste-ready YAML skeleton for the `facts:` list; "" if n/a. */
+  /** YAML skeleton of the fact to store (id, kind, description, jurisdiction); the run page seeds its form from it. "" if n/a. */
   fact_template: string;
+  /** The form field's options, as the page lists them; [] for free-text fields and older artifacts. */
+  options: string[];
+}
+
+/** One row of the `answer_plan` artifact's `fields` diagnostics; only the parts the dashboard reads. */
+export interface AnswerPlanFieldRow {
+  key: string;
+  /** Fact ids the answer engine considered for this field (`profile.<field>` for profile facts). */
+  fact_ids: string[];
 }
 
 /** The `answer_plan` artifact: one per answering pass (stage), with per-field diagnostics. */
@@ -193,7 +202,144 @@ export interface AnswerPlanArtifact {
   stage: "map_answers" | "fill" | "map_new_fields";
   review_round: number | null;
   unresolved: UnresolvedQuestion[];
+  fields: AnswerPlanFieldRow[];
   [key: string]: unknown;
+}
+
+// ── Facts (/facts) ───────────────────────────────────────────────────────
+
+/** facts.DataType */
+export type FactDataType = "text" | "boolean" | "number" | "date" | "relative_availability" | "list";
+
+/** Fact.sensitivity */
+export type FactSensitivity = "normal" | "legal" | "eeo";
+
+export type FactValue = string | number | boolean | string[];
+
+/** PUT /facts/{id} body: a fact to store in the active user's personal.yaml, always as `applicant_verified`. */
+export interface FactUpdate {
+  id: string;
+  kind: string;
+  data_type: FactDataType;
+  value: FactValue;
+  description: string;
+  aliases: string[];
+  examples: string[];
+  guidance: string;
+  jurisdiction: string | null;
+  applies_to: string;
+  sensitivity: FactSensitivity;
+}
+
+/** POST /facts body. */
+export interface NewFact extends FactUpdate {
+  /** A YAML fact id this one replaces in place; null appends (or fills a placeholder with the same id). */
+  replaces: string | null;
+}
+
+/** POST /facts and PUT /facts/{id} response. Never holds the value. */
+export interface SavedFact {
+  id: string;
+  replaced: string | null;
+}
+
+/** One `facts:` item of the active user's personal.yaml (GET /facts), value included. */
+export interface FactRecord extends FactUpdate {
+  source: "applicant_verified" | "profile";
+  /** The catalog ignores it until it gets a real value. */
+  placeholder: boolean;
+}
+
+/** GET /facts */
+export interface FactList {
+  facts: FactRecord[];
+  placeholders: string[];
+}
+
+// ── Profile (/profile) ───────────────────────────────────────────────────
+
+export interface WorkExperience {
+  title: string;
+  company: string;
+  location: string;
+  duration: string;
+  use_in_custom_prompts: boolean;
+  summary: string;
+}
+
+export interface Education {
+  school: string;
+  degree_type: string;
+  discipline: string;
+  start_month: string;
+  start_year: string;
+  end_month: string;
+  end_year: string;
+  gpa: string;
+}
+
+/** The `profile:` section of `config/users/<slug>/personal.yaml`. */
+export interface Profile {
+  full_name: string;
+  email: string;
+  phone: string;
+  location: string;
+  linkedin_url: string | null;
+  github_url: string | null;
+  portfolio_url: string | null;
+  resume_path: string;
+  years_of_experience: number;
+  skills: string[];
+  work_experience: WorkExperience[];
+  education: Education[];
+  bio: string | null;
+  cover_letter_filename: string;
+}
+
+/** PUT /profile body. `cover_letter_prompt: ""` means the shipped default prompt. */
+export interface ProfileUpdate extends Profile {
+  cover_letter_prompt: string;
+}
+
+/** GET and PUT /profile response. */
+export interface ProfileResponse {
+  /** null: the file has no `profile:` yet. */
+  profile: Profile | null;
+  cover_letter_prompt: string;
+  /** False when the database copy runs read is missing or differs from the file. */
+  db_in_sync: boolean;
+}
+
+// ── Users (/users) ───────────────────────────────────────────────────────
+
+/** An applicant YahBah applies for. Runs, the scheduled queue, profile and facts are per user. */
+export interface User {
+  id: string;
+  /** Folder name: `config/users/<slug>/`. */
+  slug: string;
+  name: string;
+  /** Gmail job alerts sent to these addresses are queued for this user. Lowercase. */
+  alert_emails: string[];
+  created_at: string;
+}
+
+/** GET /users and PUT /users/active: every user (oldest first) and the one the whole app acts for. */
+export interface UsersResponse {
+  users: User[];
+  active_user_id: string;
+}
+
+/** POST /users body. Without `slug` the server derives it from the name. */
+export interface NewUser {
+  name: string;
+  slug?: string;
+  alert_emails: string[];
+}
+
+/** PUT /users/{id} body. */
+export interface UserUpdate {
+  name?: string;
+  alert_emails?: string[];
 }
 
 export interface ReviewPayload {

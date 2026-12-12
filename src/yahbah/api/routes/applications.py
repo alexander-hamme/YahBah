@@ -15,8 +15,9 @@ from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from yahbah.api.deps import current_user
 from yahbah.api.errors import api_error
-from yahbah.db.models import ApplicationRun, JobPosting
+from yahbah.db.models import ApplicationRun, AppUser, JobPosting
 from yahbah.db.session import get_session
 from yahbah.run_state import Action, Outcome, RunStatus, SubmissionMode, allowed_actions, derive_outcome
 
@@ -171,10 +172,11 @@ async def list_applications(
     search: str | None = Query(None),
     sort: str = Query("created_at_desc"),
     session: AsyncSession = Depends(get_session),
+    user: AppUser = Depends(current_user),
 ) -> ApplicationListResponse:
     base = select(ApplicationRun).join(
         JobPosting, ApplicationRun.job_posting_id == JobPosting.id
-    ).options(selectinload(ApplicationRun.job_posting))
+    ).where(ApplicationRun.user_id == user.id).options(selectinload(ApplicationRun.job_posting))
 
     if outcomes := _outcome_filter(outcome):
         base = base.where(OUTCOME_SQL.in_(outcomes))
@@ -202,10 +204,12 @@ async def list_applications(
 @router.get("/stats", response_model=ApplicationStatsResponse)
 async def application_stats(
     session: AsyncSession = Depends(get_session),
+    user: AppUser = Depends(current_user),
 ) -> ApplicationStatsResponse:
     confirmed = ApplicationRun.email_confirmed_at.is_not(None)
     rows = await session.execute(
         select(ApplicationRun.status, ApplicationRun.submission_mode, confirmed, func.count())
+        .where(ApplicationRun.user_id == user.id)
         .group_by(ApplicationRun.status, ApplicationRun.submission_mode, confirmed)
     )
     counts = dict.fromkeys(OUTCOMES, 0)

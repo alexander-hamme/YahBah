@@ -1,8 +1,8 @@
 """Fixtures for the batch-1 close-out review invariants (QA, 2026-10-20).
 
 The activity-level tests run the real browser activities (yahbah.workflows.activities.browser) in an
-activity context on the test database, with Chrome replaced by FakeBrowserSession and the page-level
-code (fill_form, submit_and_verify, discover) replaced per test.
+activity context on the test database, with Chrome replaced by FakeBrowserSession, the run's applicant
+(load_applicant) faked and the page-level code (fill_form, submit_and_verify, discover) replaced per test.
 """
 from types import SimpleNamespace
 
@@ -10,6 +10,7 @@ import pytest
 
 from harness.activities import FakeBrowserSession
 from harness.forms import CappedAsyncio
+from harness.profile import personal_file
 
 
 @pytest.fixture
@@ -29,8 +30,9 @@ def browser_activities(monkeypatch, registry):
     """yahbah.workflows.activities.browser with the profile and page reads faked (no Chrome)."""
     from yahbah.workflows.activities import browser
 
-    async def profile():
-        return SimpleNamespace(resume_path="/tmp/resume.pdf", email="jane@example.test")
+    async def applicant(run_id):
+        return SimpleNamespace(profile=SimpleNamespace(resume_path="/tmp/resume.pdf", email="jane@example.test"),
+                               personal_path=personal_file(), user=SimpleNamespace(slug="default"))
 
     async def no_discover(session, trace):
         return None
@@ -41,7 +43,7 @@ def browser_activities(monkeypatch, registry):
     async def read_values(session, keys):
         return {k: {"value": "Jane"} for k in keys}
 
-    monkeypatch.setattr(browser, "_load_profile", profile)
+    monkeypatch.setattr(browser, "load_applicant", applicant)
     monkeypatch.setattr(browser, "discover", no_discover)
     monkeypatch.setattr(browser, "get_form_schema", form_schema)
     monkeypatch.setattr(browser, "read_values", read_values)

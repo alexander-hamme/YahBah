@@ -22,6 +22,7 @@ async def test_retry_of_an_attempted_run_is_refused(db) -> None:
 
 async def test_retry_creates_a_new_run_linked_to_the_original(db, runtime_settings) -> None:
     runtime_settings.set(submission_mode="review")
+    await db.seed_profile()
     original = await db.seed_run(status="FAILED", error_message="form_not_found", completed_at=NOW,
                                  account_email="jane.doe+job-ab12@example.test")
     before = await db.run(original)

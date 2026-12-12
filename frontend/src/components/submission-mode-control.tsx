@@ -4,7 +4,7 @@ import { useId } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Loader2, RotateCw } from "lucide-react";
 import { setSubmissionMode } from "@/lib/api";
-import { RUNTIME_SETTINGS_KEY, useRuntimeSettings } from "@/lib/queries";
+import { runtimeSettingsKey, useActiveUser, useRuntimeSettings } from "@/lib/queries";
 import { toast } from "@/lib/toast";
 import type { SubmissionMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -29,13 +29,16 @@ export function modeLabel(mode: SubmissionMode | null | undefined): string {
 export function SubmissionModeControl() {
   const queryClient = useQueryClient();
   const hintId = useId();
+  const userId = useActiveUser()?.id;
   const { data, isPending, isError, error, refetch, isFetching } = useRuntimeSettings();
 
   const mutation = useMutation({
     mutationFn: setSubmissionMode,
     meta: { errorTitle: "Couldn't change the mode" },
-    onSuccess: (settings) => {
-      queryClient.setQueryData(RUNTIME_SETTINGS_KEY, settings);
+    // The user whose mode was on screen: the server answered with their settings.
+    onMutate: () => ({ userId }),
+    onSuccess: (settings, _mode, { userId: owner }) => {
+      if (owner) queryClient.setQueryData(runtimeSettingsKey(owner), settings);
       toast.success(
         `New runs: ${modeLabel(settings.submission_mode)}`,
         "Runs that already started keep the mode they started with."

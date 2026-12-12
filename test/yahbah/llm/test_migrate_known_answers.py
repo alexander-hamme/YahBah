@@ -28,24 +28,31 @@ profile:
 
 
 @pytest.fixture
-def migrate(tmp_path, monkeypatch):
+def home(tmp_path, monkeypatch):
+    """The active (default) user's directory, holding the legacy personal.yaml."""
+    monkeypatch.setattr(settings, "users_dir", str(tmp_path / "users"))
+    home = tmp_path / "users" / "default"
+    home.mkdir(parents=True)
+    (home / "personal.yaml").write_text(LEGACY)
+    return home
+
+
+@pytest.fixture
+def migrate(home):
     spec = importlib.util.spec_from_file_location("migrate_known_answers", REPO / "scripts" / "migrate_known_answers.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    personal = tmp_path / "personal.yaml"
-    personal.write_text(LEGACY)
-    monkeypatch.setattr(settings, "personal_path", str(personal))
     return module
 
 
-def draft_facts(tmp_path) -> dict[str, dict]:
-    return {f["id"]: f for f in yaml.safe_load((tmp_path / "personal.facts-draft.yaml").read_text())["facts"]}
+def draft_facts(home) -> dict[str, dict]:
+    return {f["id"]: f for f in yaml.safe_load((home / "personal.facts-draft.yaml").read_text())["facts"]}
 
 
-def test_known_answers_become_typed_draft_facts(migrate, tmp_path, capsys) -> None:
-    before = (tmp_path / "personal.yaml").read_bytes()
+def test_known_answers_become_typed_draft_facts(migrate, home, capsys) -> None:
+    before = (home / "personal.yaml").read_bytes()
     assert migrate.main([]) == 0
-    facts = draft_facts(tmp_path)
+    facts = draft_facts(home)
     for fact in facts.values():
         Fact.model_validate(fact)  # every draft fact is valid as written
 
@@ -68,7 +75,7 @@ def test_known_answers_become_typed_draft_facts(migrate, tmp_path, capsys) -> No
     other = facts["favourite_colour"]
     assert (other["kind"], other["description"]) == ("unclassified", "Stored answer for: favourite colour")
 
-    text = (tmp_path / "personal.facts-draft.yaml").read_text()
+    text = (home / "personal.facts-draft.yaml").read_text()
     assert "# REVIEW: kind guessed from the key name\n- id: favourite_colour" in text
     assert "# PLACEHOLDER: replace or delete\n- id: zip_code_of_residence" in text
     assert not text.split("- id: work_authorization\n")[0].splitlines()[-1].startswith("#")  # a known key: no flag
@@ -76,20 +83,20 @@ def test_known_answers_become_typed_draft_facts(migrate, tmp_path, capsys) -> No
     out = capsys.readouterr().out
     assert "favourite_colour" in out and "zip_code_of_residence" in out
     assert "Green" not in out and "US Citizen" not in out  # ids and counts only, never values
-    assert (tmp_path / "personal.yaml").read_bytes() == before  # never written
+    assert (home / "personal.yaml").read_bytes() == before  # never written
 
 
-def test_an_existing_draft_is_not_overwritten_without_force(migrate, tmp_path) -> None:
-    draft = tmp_path / "personal.facts-draft.yaml"
+def test_an_existing_draft_is_not_overwritten_without_force(migrate, home) -> None:
+    draft = home / "personal.facts-draft.yaml"
     draft.write_text("# my reviewed draft\n")
-    assert migrate.main([]) == 1
+    assert migrate.main(["--user", "default"]) == 1
     assert draft.read_text() == "# my reviewed draft\n"
     assert migrate.main(["--force"]) == 0
-    assert "work_authorization" in draft_facts(tmp_path)
+    assert "work_authorization" in draft_facts(home)
 
 
-def test_nothing_to_migrate_without_known_answers(migrate, tmp_path, capsys) -> None:
-    (tmp_path / "personal.yaml").write_text("facts: []\n")
+def test_nothing_to_migrate_without_known_answers(migrate, home, capsys) -> None:
+    (home / "personal.yaml").write_text("facts: []\n")
     assert migrate.main([]) == 0
     assert "nothing to migrate" in capsys.readouterr().out
-    assert not (tmp_path / "personal.facts-draft.yaml").exists()
+    assert not (home / "personal.facts-draft.yaml").exists()

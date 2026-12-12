@@ -1,6 +1,7 @@
 """URL intake policy, fetching under it, and job-URL identity. Offline: a fake resolver and
 httpx.MockTransport stand in for DNS and the network."""
 import socket
+import uuid
 from types import SimpleNamespace
 
 import httpx
@@ -8,6 +9,7 @@ import pytest
 from fastapi import FastAPI
 
 from yahbah.agent.boards import GREENHOUSE
+from yahbah.api.deps import current_user
 from yahbah.api.routes import jobs as jobs_route
 from yahbah.api.routes import scheduled as scheduled_route
 from yahbah.db.session import get_session
@@ -235,11 +237,14 @@ class _NoDB:
         pytest.fail(f"DB session used: {name}")
 
 
+USER = SimpleNamespace(id=uuid.uuid4(), slug="default", name="Default")
+
+
 @pytest.fixture
 def api(monkeypatch):
     submitted: list[str] = []
 
-    async def no_submit(job_url, temporal):
+    async def no_submit(job_url, temporal, **kwargs):
         submitted.append(job_url)
         return "run"
 
@@ -248,6 +253,7 @@ def api(monkeypatch):
     app.include_router(jobs_route.router, prefix="/jobs")
     app.include_router(scheduled_route.router, prefix="/scheduled")
     app.dependency_overrides[get_session] = lambda: _NoDB()
+    app.dependency_overrides[current_user] = lambda: USER
     app.state.temporal = object()
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
     return SimpleNamespace(client=client, submitted=submitted, app=app)
@@ -277,7 +283,7 @@ async def test_post_scheduled_rejects_unsafe_urls(api, url):
 
 async def test_promoting_a_stored_unsafe_url_is_refused(api):
     """submit_job_for_application re-checks the policy, so a stored row can't reach a workflow."""
-    row = SimpleNamespace(status="SCHEDULED", job_url="http://192.168.1.1/apply/x")
+    row = SimpleNamespace(status="SCHEDULED", job_url="http://192.168.1.1/apply/x", user_id=USER.id)
 
     class Session:
         async def get(self, model, uid):

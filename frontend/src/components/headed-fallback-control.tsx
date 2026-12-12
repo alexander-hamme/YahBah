@@ -4,7 +4,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Info, Loader2, RotateCw } from "lucide-react";
 import { setHeadedFallback } from "@/lib/api";
-import { RUNTIME_SETTINGS_KEY, useRuntimeSettings } from "@/lib/queries";
+import { runtimeSettingsKey, useActiveUser, useRuntimeSettings } from "@/lib/queries";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 
@@ -23,13 +23,16 @@ export function HeadedFallbackControl() {
   const id = useId();
   const [helpOpen, setHelpOpen] = useState(false);
   const helpRef = useRef<HTMLDivElement>(null);
+  const userId = useActiveUser()?.id;
   const { data, isPending, isError, error, refetch, isFetching } = useRuntimeSettings();
 
   const mutation = useMutation({
     mutationFn: setHeadedFallback,
     meta: { errorTitle: "Couldn't change the visible-browser fallback" },
-    onSuccess: (settings) => {
-      queryClient.setQueryData(RUNTIME_SETTINGS_KEY, settings);
+    // The user whose setting was on screen: the server answered with their settings.
+    onMutate: () => ({ userId }),
+    onSuccess: (settings, _enabled, { userId: owner }) => {
+      if (owner) queryClient.setQueryData(runtimeSettingsKey(owner), settings);
       toast.success(
         `Visible-browser fallback ${settings.browser_headed_fallback ? "on" : "off"} for new runs`,
         "Runs that already started keep the setting they started with."

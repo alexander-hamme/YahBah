@@ -2,9 +2,9 @@
 
 - DATABASE_URL points at a database that doesn't exist, so code that escapes the `db` fixture's
   patch fails loudly instead of touching the real `yahbah` database.
-- ARTIFACTS_DIR, PERSONAL_PATH and PROMPTS_PATH point at a per-session temp dir, the synthetic
-  applicant (harness.profile) and the public prompts file: tests never write artifacts/ or read
-  config/personal*.yaml.
+- ARTIFACTS_DIR, USERS_DIR and PROMPTS_PATH point at a per-session temp dir, the synthetic
+  applicant (harness.profile, as the default user's USERS_DIR/default/personal.yaml) and the public
+  prompts file: tests never write artifacts/ or read config/users/ or config/personal*.yaml.
 - browser-use telemetry, cloud sync and its PyPI version check are off (the version check runs at
   every Agent start otherwise, which is network).
 - DNS lookups of anything but localhost raise socket.gaierror (recorded in BLOCKED_HOSTS), except
@@ -24,6 +24,7 @@ from harness import profile
 
 REPO = Path(__file__).resolve().parents[2]
 SESSION_DIR = Path(tempfile.mkdtemp(prefix="yahbah-tests-"))
+USERS_DIR = SESSION_DIR / "users"
 GUARD_DATABASE_URL = "postgresql+psycopg://yahbah_test@localhost/yahbah_test_unpatched_guard"
 FAKE_DOMAIN = "harness.example"
 FAKE_PUBLIC_IP = "93.184.215.14"  # a global address; the connect guard stops any real connection to it
@@ -47,7 +48,8 @@ def install() -> None:
     os.environ["DATABASE_URL"] = GUARD_DATABASE_URL
     os.environ["ARTIFACTS_DIR"] = str(SESSION_DIR / "artifacts")
     os.environ["PROMPTS_PATH"] = str(REPO / "config" / "prompts.yaml")
-    os.environ["PERSONAL_PATH"] = str(profile.write_personal(SESSION_DIR / "personal.yaml"))
+    os.environ["USERS_DIR"] = str(USERS_DIR)
+    profile.write_personal(USERS_DIR / "default" / "personal.yaml")
     os.environ["ANONYMIZED_TELEMETRY"] = "false"
     os.environ["BROWSER_USE_CLOUD_SYNC"] = "false"
     os.environ["BROWSER_USE_VERSION_CHECK"] = "false"

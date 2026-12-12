@@ -27,7 +27,7 @@ IN_FLIGHT: frozenset[str] = frozenset({"PENDING", "RUNNING", "AWAITING_REVIEW"})
 TERMINAL: frozenset[str] = frozenset(get_args(RunStatus)) - IN_FLIGHT
 
 FailureReason = Literal[
-    # discover / map
+    # discover / map (captcha also at submit: a captcha checkbox whose one click didn't pass)
     "form_not_found", "form_unmapped", "form_changed", "job_closed", "login_wall", "captcha", "blocked",
     # answers / fill
     "needs_answer", "fill_failed", "possibly_submitted",
@@ -93,7 +93,8 @@ class Blocker:
 
 
 def posting_key(job_posting_id: UUID) -> str:
-    """The submission_claim key of a posting (batch 1; B2's (ats, tenant, job_id) replaces it)."""
+    """A posting's submission_claim.posting_key; a claim is keyed (user_id, posting_key) (batch 1; B2's
+    (ats, tenant, job_id) replaces it)."""
     return str(job_posting_id)
 
 
@@ -111,15 +112,18 @@ def _block_reason(status: str, submit_attempted_at, email_confirmed_at) -> Block
     return None
 
 
-async def possibly_applied(session, job_posting_id: UUID, *, exclude_run_id: UUID | None = None) -> Blocker | None:
-    """What blocks a new application to this posting, or None (contract §5).
+async def possibly_applied(session, user_id: UUID, job_posting_id: UUID, *,
+                           exclude_run_id: UUID | None = None) -> Blocker | None:
+    """What blocks `user_id` from applying to this posting again, or None (contract §5). Per user:
+    another user's runs and claims never block.
 
     A run blocks unless it is a testing-mode run or ended (FAILED, CANCELLED, EXPIRED, DUPLICATE)
-    without ever claiming submit or getting a confirmation email. The posting's submission claim
-    blocks too, unless it is exclude_run_id's own.
+    without ever claiming submit or getting a confirmation email. The user's submission claim on the
+    posting blocks too, unless it is exclude_run_id's own.
     """
     query = select(ApplicationRun.id, ApplicationRun.status, ApplicationRun.submit_attempted_at,
                    ApplicationRun.email_confirmed_at).where(
+        ApplicationRun.user_id == user_id,
         ApplicationRun.job_posting_id == job_posting_id,
         ApplicationRun.submission_mode.is_distinct_from("testing"),
         or_(ApplicationRun.status.in_(IN_FLIGHT | {"COMPLETED", "SUBMIT_UNCERTAIN"}),
@@ -134,7 +138,8 @@ async def possibly_applied(session, job_posting_id: UUID, *, exclude_run_id: UUI
         return min(found, key=lambda b: _BLOCK_ORDER.index(b.reason))
 
     claim = (await session.execute(
-        select(SubmissionClaim).where(SubmissionClaim.posting_key == posting_key(job_posting_id))
+        select(SubmissionClaim).where(SubmissionClaim.user_id == user_id,
+                                      SubmissionClaim.posting_key == posting_key(job_posting_id))
     )).scalar_one_or_none()
     if claim is None or (exclude_run_id is not None and claim.run_id == exclude_run_id):
         return None
@@ -145,7 +150,8 @@ async def possibly_applied(session, job_posting_id: UUID, *, exclude_run_id: UUI
     return Blocker(claim.run_id, status, "claim")
 
 
-async def possibly_applied_url(session, url: str, *, exclude_run_id: UUID | None = None) -> Blocker | None:
+async def possibly_applied_url(session, user_id: UUID, url: str, *,
+                               exclude_run_id: UUID | None = None) -> Blocker | None:
     """possibly_applied() for a URL: every posting whose URL or canonical URL is `url`, or `url` in its
     canonical form (contract §5)."""
     urls = {url, canonicalize_url(url)}
@@ -153,7 +159,7 @@ async def possibly_applied_url(session, url: str, *, exclude_run_id: UUID | None
         select(JobPosting.id).where(or_(JobPosting.url.in_(urls), JobPosting.canonical_url.in_(urls)))
     )).scalars().all()
     for posting_id in posting_ids:
-        if blocker := await possibly_applied(session, posting_id, exclude_run_id=exclude_run_id):
+        if blocker := await possibly_applied(session, user_id, posting_id, exclude_run_id=exclude_run_id):
             return blocker
     return None
 
@@ -203,23 +209,26 @@ def _owned(run_id: str, workflow_id: str, owner: Owner | None) -> list:
 
 
 async def claim_submission(run_id: str, workflow_id: str, job_posting_id: UUID) -> bool:
-    """Atomically record the submit attempt and claim the posting; click only if True (contract §6).
+    """Atomically record the submit attempt and claim the posting for the run's user; click only if True
+    (contract §6).
 
     One transaction: the run must be RUNNING, owned by workflow_id, leased to the calling activity
-    attempt and never attempted, and the posting must be unclaimed. Anything else rolls back and
-    returns False.
+    attempt and never attempted, and the posting must be unclaimed by the run's user. Anything else
+    rolls back and returns False.
     """
     owner = activity_owner()
     async with AsyncSessionLocal() as session:
-        marked = await session.execute(
+        user_id = (await session.execute(
             update(ApplicationRun).where(*_owned(run_id, workflow_id, owner), ApplicationRun.status == "RUNNING",
                                          ApplicationRun.submit_attempted_at.is_(None))
             .values(submit_attempted_at=func.now(), updated_at=func.now(), **lease_values(owner))
-            .execution_options(synchronize_session=False))
-        if marked.rowcount != 1:
+            .returning(ApplicationRun.user_id)
+            .execution_options(synchronize_session=False))).scalar_one_or_none()
+        if user_id is None:
             await session.rollback()
             return False
-        claimed = await session.execute(_insert_claim(run_id, job_posting_id).returning(SubmissionClaim.posting_key))
+        claimed = await session.execute(
+            _insert_claim(run_id, user_id, job_posting_id).returning(SubmissionClaim.posting_key))
         if claimed.first() is None:  # the posting is already claimed
             await session.rollback()
             return False
@@ -228,7 +237,8 @@ async def claim_submission(run_id: str, workflow_id: str, job_posting_id: UUID) 
 
 
 async def record_possible_submission(run_id: str, workflow_id: str, job_posting_id: UUID) -> None:
-    """Agent tripwire fired: mark the run attempted and claim the posting, so it ends SUBMIT_UNCERTAIN (contract §6).
+    """Agent tripwire fired: mark the run attempted and claim the posting for the run's user, so it ends
+    SUBMIT_UNCERTAIN (contract §6).
 
     Unlike claim_submission this never refuses: a submission may already have happened. The run is
     marked attempted only while the caller holds its lease, but the posting is always claimed
@@ -236,16 +246,19 @@ async def record_possible_submission(run_id: str, workflow_id: str, job_posting_
     """
     owner = activity_owner()
     async with AsyncSessionLocal() as session:
+        user_id = (await session.execute(
+            select(ApplicationRun.user_id).where(ApplicationRun.id == UUID(run_id)))).scalar_one()
         await session.execute(
             update(ApplicationRun)
             .where(*_owned(run_id, workflow_id, owner), ApplicationRun.submit_attempted_at.is_(None))
             .values(submit_attempted_at=func.now(), updated_at=func.now())
             .execution_options(synchronize_session=False))
-        await session.execute(_insert_claim(run_id, job_posting_id))
+        await session.execute(_insert_claim(run_id, user_id, job_posting_id))
         await session.commit()
 
 
-def _insert_claim(run_id: str, job_posting_id: UUID):
+def _insert_claim(run_id: str, user_id: UUID, job_posting_id: UUID):
     return (pg_insert(SubmissionClaim)
-            .values(posting_key=posting_key(job_posting_id), run_id=UUID(run_id), claimed_at=func.now())
-            .on_conflict_do_nothing(index_elements=["posting_key"]))
+            .values(user_id=user_id, posting_key=posting_key(job_posting_id), run_id=UUID(run_id),
+                    claimed_at=func.now())
+            .on_conflict_do_nothing(index_elements=["user_id", "posting_key"]))

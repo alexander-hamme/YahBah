@@ -19,7 +19,7 @@ print(json.dumps({
     "settings_yaml": str(config._SETTINGS_PATH),
     "env_file": str(config.Settings.model_config["env_file"]),
     "prompts": config.settings.prompts_path,
-    "personal": config.settings.personal_path,
+    "users": config.settings.users_dir,
     "artifacts": config.settings.artifacts_dir,
 }))
 """
@@ -27,7 +27,7 @@ print(json.dumps({
 
 def test_paths_resolve_against_project_root_from_any_cwd(tmp_path):
     env = {**os.environ, "ARTIFACTS_DIR": "./artifacts", "PROMPTS_PATH": "config/prompts.yaml",
-           "PERSONAL_PATH": "config/personal.yaml"}
+           "USERS_DIR": "config/users"}
     out = subprocess.run([sys.executable, "-c", _PROBE], cwd=tmp_path, env=env,
                          capture_output=True, text=True, check=True).stdout
     paths = json.loads(out.strip().splitlines()[-1])
@@ -36,7 +36,7 @@ def test_paths_resolve_against_project_root_from_any_cwd(tmp_path):
     assert Path(paths["settings_yaml"]) == ROOT / "config" / "settings.yaml"
     assert Path(paths["env_file"]) == ROOT / ".env"
     assert Path(paths["prompts"]) == ROOT / "config" / "prompts.yaml"
-    assert Path(paths["personal"]) == ROOT / "config" / "personal.yaml"
+    assert Path(paths["users"]) == ROOT / "config" / "users"
     assert Path(paths["artifacts"]) == ROOT / "artifacts"
 
 
@@ -49,9 +49,9 @@ def test_absolute_overrides_are_kept(tmp_path):
 
 def test_defaults_resolve_against_project_root(monkeypatch):
     from yahbah import config
-    for var in ("ARTIFACTS_DIR", "PROMPTS_PATH", "PERSONAL_PATH"):
+    for var in ("ARTIFACTS_DIR", "PROMPTS_PATH", "USERS_DIR"):
         monkeypatch.delenv(var, raising=False)
     s = config.Settings(_env_file=None)
     assert Path(s.artifacts_dir) == ROOT / "artifacts"
     assert Path(s.prompts_path) == ROOT / "config" / "prompts.yaml"
-    assert Path(s.personal_path) == ROOT / "config" / "personal.yaml"
+    assert Path(s.users_dir) == ROOT / "config" / "users"

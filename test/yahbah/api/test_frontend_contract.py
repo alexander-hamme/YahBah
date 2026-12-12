@@ -1,5 +1,5 @@
-"""The frontend's hand-written run-lifecycle unions (frontend/src/lib/types.ts) match run_state.py, so a
-value added on the server can't reach the dashboard unlabelled. Static check: no Node needed."""
+"""The frontend's hand-written unions (frontend/src/lib/types.ts) match run_state.py and the fact model (llm/facts.py),
+so a value added on the server can't reach the dashboard unlabelled. Static check: no Node needed."""
 import re
 from pathlib import Path
 from typing import get_args
@@ -7,6 +7,8 @@ from typing import get_args
 import pytest
 
 from yahbah import run_state
+from yahbah.llm import facts
+from yahbah.llm.facts import Fact
 
 TYPES_TS = Path(__file__).resolve().parents[3] / "frontend" / "src" / "lib" / "types.ts"
 
@@ -23,6 +25,8 @@ def _ts_union(name: str) -> list[str]:
     ("FailureReason", run_state.FailureReason),
     ("SubmissionMode", run_state.SubmissionMode),
     ("Origin", run_state.Origin),
+    ("FactDataType", facts.DataType),
+    ("FactSensitivity", Fact.model_fields["sensitivity"].annotation),
 ])
 def test_frontend_union_matches_run_state(ts_name, literal) -> None:
     assert sorted(_ts_union(ts_name)) == sorted(get_args(literal))

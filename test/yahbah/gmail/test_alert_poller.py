@@ -1,4 +1,5 @@
-"""Discovery gate: the pollers' off switches, admission of scored jobs only, and bounded promotion.
+"""Discovery gate: the pollers' off switches, routing alerts to the user who connected the recipient
+address, admission of scored jobs only, and bounded promotion.
 
 Offline: Gmail, the DB session factory, the scorer and run creation are all faked.
 """
@@ -7,6 +8,7 @@ import base64
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +18,16 @@ from yahbah.gmail.alert_parser import ExtractedJob
 
 NOW = datetime.now(timezone.utc)
 JOB = ExtractedJob(url="https://jobs.example.com/jobs/1", snippet="Senior Engineer at Acme", source="other")
+ALICE = SimpleNamespace(id=uuid.uuid4(), slug="alice", name="Alice", alert_emails=["alice@example.test"],
+                        created_at=NOW - timedelta(days=2))
+BOB = SimpleNamespace(id=uuid.uuid4(), slug="bob", name="Bob", alert_emails=["bob@example.test"],
+                      created_at=NOW - timedelta(days=1))
+USERS = [ALICE, BOB]
+
+
+def ctx(*, min_score: int = 0, profile_text: str = "profile") -> alert_poller.UserContext:
+    return alert_poller.UserContext(personal_path=Path("personal.yaml"), profile_text=profile_text,
+                                    min_score=min_score, delay_hours=24)
 
 
 class Recorder:
@@ -187,11 +199,11 @@ def page(monkeypatch):
 
 
 async def test_scorer_raising_makes_the_job_unpromotable(monkeypatch, page):
-    async def boom(profile_text, text):
+    async def boom(profile_text, text, **_):
         raise TimeoutError("ollama")
     monkeypatch.setattr(alert_poller, "score_job", boom)
 
-    a = await alert_poller._evaluate_job(JOB, profile_text="profile", min_score=0)
+    a = await alert_poller._evaluate_job(JOB, ctx())
 
     assert (a.status, a.match_score, a.match_rationale) == ("SKIPPED", None, "not scored: TimeoutError")
 
@@ -199,7 +211,7 @@ async def test_scorer_raising_makes_the_job_unpromotable(monkeypatch, page):
 async def test_scorer_returning_no_score_makes_the_job_unpromotable(monkeypatch, page):
     monkeypatch.setattr(alert_poller, "score_job", Recorder((None, None)))
 
-    a = await alert_poller._evaluate_job(JOB, profile_text="profile", min_score=0)
+    a = await alert_poller._evaluate_job(JOB, ctx())
 
     assert (a.status, a.match_score, a.match_rationale) == ("SKIPPED", None, "not scored: no score returned")
 
@@ -209,8 +221,7 @@ async def test_nothing_to_score_makes_the_job_unpromotable(monkeypatch):
     score = Recorder((80, "fit"))
     monkeypatch.setattr(alert_poller, "score_job", score)
 
-    a = await alert_poller._evaluate_job(
-        ExtractedJob(url=JOB.url, snippet="", source="other"), profile_text="profile", min_score=0)
+    a = await alert_poller._evaluate_job(ExtractedJob(url=JOB.url, snippet="", source="other"), ctx())
 
     assert a.status == "SKIPPED" and a.match_rationale.startswith("not scored:") and score.calls == []
 
@@ -224,33 +235,43 @@ async def test_nothing_to_score_makes_the_job_unpromotable(monkeypatch):
 async def test_scored_jobs_follow_the_threshold(monkeypatch, page, score, min_score, status):
     monkeypatch.setattr(alert_poller, "score_job", Recorder((score, "rationale")))
 
-    a = await alert_poller._evaluate_job(JOB, profile_text="profile", min_score=min_score)
+    a = await alert_poller._evaluate_job(JOB, ctx(min_score=min_score))
 
     assert (a.status, a.match_score, a.match_rationale) == (status, score, "rationale")
 
 
-def alert_message(message_id: str, *, age_days: float) -> dict:
+def alert_message(message_id: str, *, age_days: float, to: str | None = "Bob <bob@example.test>",
+                  delivered_to: str | None = None) -> dict:
     html = '<a href="https://jobs.example.com/jobs/1">Senior Engineer</a>'
+    headers = [{"name": "From", "value": "Jobright <alerts@jobright.ai>"},
+               {"name": "Subject", "value": "New jobs for you"}]
+    if to is not None:
+        headers.append({"name": "To", "value": to})
+    if delivered_to is not None:
+        headers.append({"name": "Delivered-To", "value": delivered_to})
     return {
         "id": message_id,
         "internalDate": str(int((time.time() - age_days * 86400) * 1000)),
         "payload": {
             "mimeType": "text/html",
-            "headers": [{"name": "From", "value": "Jobright <alerts@jobright.ai>"},
-                        {"name": "Subject", "value": "New jobs for you"}],
+            "headers": headers,
             "body": {"data": base64.urlsafe_b64encode(html.encode()).decode()},
         },
     }
 
 
 async def process(gmail, message_id, **overrides):
-    kwargs = dict(sender_patterns=["*@jobright.ai"], profile_text="profile", alert_label_id="Label_1",
-                  auto_archive=True, min_score=0, delay_hours=24, max_age_days=14)
+    kwargs = dict(sender_patterns=["*@jobright.ai"], alert_label_id="Label_1", auto_archive=True,
+                  max_age_days=14, users=USERS, user_context={u.id: ctx() for u in USERS})
     return await alert_poller._process_message(gmail, message_id, **(kwargs | overrides))
 
 
+def labels(log: list) -> list:
+    return [entry for entry in log if entry[0] == "_modify_labels"]
+
+
 async def test_unscored_job_from_an_alert_is_stored_skipped(monkeypatch, page):
-    async def boom(profile_text, text):
+    async def boom(profile_text, text, **_):
         raise RuntimeError("model unavailable")
     db, log = FakeDB(), []
     monkeypatch.setattr(alert_poller, "AsyncSessionLocal", db)
@@ -273,15 +294,97 @@ async def test_stale_alert_is_not_processed(monkeypatch, page):
     queued = await process(FakeGmail(log, {"m1": alert_message("m1", age_days=30)}), "m1")
 
     assert queued == 0 and extract.calls == [] and page.calls == [] and db.added == []
-    assert [entry for entry in log if entry[0] == "_modify_labels"] == []
+    assert labels(log) == []
+
+
+# ── Routing: an alert belongs to the user who connected its recipient address ─────────────────
+
+@pytest.mark.parametrize("to, delivered_to", [
+    ("Bob <bob@example.test>", None),
+    ("bob+alerts@example.test", None),               # +tag ignored
+    ('"Bob" <BOB+Jobright@Example.TEST>', None),     # case ignored
+    ("jobs-list@lists.example.test", "bob@example.test"),  # To unconnected: Delivered-To decides
+    (None, "bob+x@example.test"),
+])
+async def test_alert_is_queued_for_the_user_who_connected_the_recipient(monkeypatch, page, to, delivered_to):
+    db, log = FakeDB(), []
+    score = Recorder((80, "fit"))
+    monkeypatch.setattr(alert_poller, "AsyncSessionLocal", db)
+    monkeypatch.setattr(alert_poller, "extract_job_urls", Recorder([JOB]))
+    monkeypatch.setattr(alert_poller, "score_job", score)
+    contexts = {ALICE.id: ctx(profile_text="alice profile"), BOB.id: ctx(profile_text="bob profile")}
+    message = alert_message("m1", age_days=1, to=to, delivered_to=delivered_to)
+
+    queued = await process(FakeGmail(log, {"m1": message}), "m1", user_context=contexts)
+
+    assert queued == 1
+    [row] = db.added
+    assert (row.user_id, row.status, row.job_url) == (BOB.id, "SCHEDULED", JOB.url)
+    [(args, _)] = score.calls
+    assert args[0] == "bob profile"
+    assert labels(log) == [("_modify_labels", "m1", ["Label_1"], ["INBOX"])]
+
+
+@pytest.mark.parametrize("to, delivered_to", [
+    ("Nobody <nobody@example.test>", None),
+    ("bob@other.test", "nobody@example.test"),
+    (None, None),
+])
+async def test_alert_nobody_connected_is_left_alone(monkeypatch, page, to, delivered_to):
+    db, log = FakeDB(), []
+    extract = Recorder([JOB])
+    monkeypatch.setattr(alert_poller, "AsyncSessionLocal", db)
+    monkeypatch.setattr(alert_poller, "extract_job_urls", extract)
+    message = alert_message("m1", age_days=1, to=to, delivered_to=delivered_to)
+
+    queued = await process(FakeGmail(log, {"m1": message}), "m1")
+
+    assert queued == 0 and extract.calls == [] and page.calls == [] and db.added == []
+    assert labels(log) == []
+
+
+async def test_the_first_user_by_creation_wins_a_shared_address(monkeypatch, page):
+    db, log = FakeDB(), []
+    monkeypatch.setattr(alert_poller, "AsyncSessionLocal", db)
+    monkeypatch.setattr(alert_poller, "extract_job_urls", Recorder([JOB]))
+    monkeypatch.setattr(alert_poller, "score_job", Recorder((80, "fit")))
+    shared = SimpleNamespace(**(vars(BOB) | {"id": uuid.uuid4(), "slug": "bob-too",
+                                             "created_at": NOW, "alert_emails": ["bob@example.test"]}))
+    users = [BOB, shared]
+
+    await process(FakeGmail(log, {"m1": alert_message("m1", age_days=1)}), "m1",
+                  users=users, user_context={u.id: ctx() for u in users})
+
+    [row] = db.added
+    assert row.user_id == BOB.id
+
+
+async def test_user_context_is_read_once_per_cycle_from_the_users_own_files(monkeypatch):
+    paths, summaries, reads = [], [], []
+    monkeypatch.setattr(alert_poller, "personal_path", lambda slug: paths.append(slug) or Path(f"users/{slug}.yaml"))
+    monkeypatch.setattr(alert_poller, "build_profile_summary", lambda path: summaries.append(path) or f"text of {path}")
+
+    async def runtime_settings(user=None):
+        reads.append(user)
+        return {"job_alert_min_match_score": 70, "job_alert_promotion_delay_hours": 3}
+    monkeypatch.setattr(alert_poller, "get_runtime_settings", runtime_settings)
+    cache: dict = {}
+
+    first = await alert_poller._user_context(BOB, cache)
+    again = await alert_poller._user_context(BOB, cache)
+
+    assert first is again and paths == ["bob"] and reads == ["bob"]
+    assert first == alert_poller.UserContext(personal_path=Path("users/bob.yaml"),
+                                             profile_text="text of users/bob.yaml", min_score=70, delay_hours=3)
 
 
 # ── Promotion: capped per cycle, stale rows expire ──────────────────────────────────────────
 
-def scheduled_row(*, created_days_ago: float, promote_minutes_ago: float, status="SCHEDULED", hold=False):
+def scheduled_row(*, created_days_ago: float, promote_minutes_ago: float, status="SCHEDULED", hold=False,
+                  user=BOB):
     return SimpleNamespace(
         id=uuid.uuid4(), job_url=f"https://jobs.example.com/jobs/{uuid.uuid4().hex[:8]}",
-        status=status, hold=hold, promoted_run_id=None,
+        user_id=user.id, status=status, hold=hold, promoted_run_id=None,
         created_at=NOW - timedelta(days=created_days_ago),
         promote_after=NOW - timedelta(minutes=promote_minutes_ago),
     )
@@ -319,6 +422,7 @@ async def test_promotion_cycle_starts_at_most_cap_runs_and_expires_stale_rows(mo
 
     assert promoted == 5 and len(submit.calls) == 5
     assert stale.job_url not in [args[0] for args, _ in submit.calls]
+    assert {kwargs["user_id"] for _, kwargs in submit.calls} == {BOB.id}
     assert sum(r.status == "PROMOTED" for r in fresh) == 5
     [expiry] = db.updates
     params = expiry.compile().params
@@ -330,3 +434,24 @@ async def test_promotion_without_temporal_does_nothing(monkeypatch):
     monkeypatch.setattr(alert_poller, "AsyncSessionLocal", db)
     assert await alert_poller._promote_ready_jobs(None, {}) == 0
     assert db.updates == []
+
+
+async def test_a_job_of_a_user_without_a_profile_stays_scheduled(monkeypatch):
+    from yahbah.jobs import ProfileMissing
+
+    alices = scheduled_row(created_days_ago=1, promote_minutes_ago=10, user=ALICE)
+    bobs = scheduled_row(created_days_ago=1, promote_minutes_ago=5, user=BOB)
+    db = FakeDB([alices, bobs])
+
+    async def submit(job_url, temporal_client, *, user_id, **_):
+        if user_id == ALICE.id:
+            raise ProfileMissing(ALICE)
+        return str(uuid.uuid4())
+    monkeypatch.setattr(alert_poller, "AsyncSessionLocal", db)
+    monkeypatch.setattr("yahbah.jobs.submit_job_for_application", submit)
+
+    promoted = await alert_poller._promote_ready_jobs(object(), {})
+
+    assert promoted == 1
+    assert (alices.status, alices.promoted_run_id) == ("SCHEDULED", None)
+    assert bobs.status == "PROMOTED"

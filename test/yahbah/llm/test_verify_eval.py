@@ -38,6 +38,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+from harness.profile import personal_file
 from yahbah.agent.options import norm
 from yahbah.llm.answer_checks import PROFILE_RECORD_KINDS
 from yahbah.llm.answers import VERIFY_ROLE, AnswerEngine, JobContext, ProposedAnswer
@@ -76,7 +77,7 @@ def test_dataset_meets_the_minimum_and_cites_real_facts(applicant_facts) -> None
     and quotes / absences are ones C7 lets through to the verifier (each quote is literally in a cited
     fact; an absence cites a fact that is not a profile record), so the verifier is what judges them."""
     applicant_facts.set_facts(FACTS)
-    catalog = load_facts(SimpleNamespace(**ANSWER_EVAL["applicant"]["profile"]))
+    catalog = load_facts(SimpleNamespace(**ANSWER_EVAL["applicant"]["profile"]), personal_file())
     assert catalog.placeholders == ()
     assert {f["id"] for f in FACTS} <= set(catalog.facts)
     ids = [i["id"] for i in ITEMS]
@@ -211,7 +212,7 @@ async def test_verifier_eval(applicant_facts, monkeypatch) -> None:
     monkeypatch.setattr("yahbah.llm.answers.VERIFY_ROLE", role)
     model = spec(role).model
     applicant_facts.set_facts(FACTS)
-    catalog = load_facts(SimpleNamespace(**ANSWER_EVAL["applicant"]["profile"]))
+    catalog = load_facts(SimpleNamespace(**ANSWER_EVAL["applicant"]["profile"]), personal_file())
     repeats = int(os.environ.get("YAHBAH_EVAL_REPEATS", "1"))
 
     report, failures = {"role": role, "model": model, "modes": {}}, []

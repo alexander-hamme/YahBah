@@ -19,6 +19,31 @@ class Base(DeclarativeBase):
 
 
 # ---------------------------------------------------------------------------
+# app_user — an applicant whose runs, queue, profile and settings are kept apart (no logins)
+# ---------------------------------------------------------------------------
+
+class AppUser(Base):
+    __tablename__ = "app_user"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    # config/users/<slug>/ holds the user's personal.yaml and settings.yaml (config.user_dir)
+    slug: Mapped[str] = mapped_column(String, nullable=False, unique=True)
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    # Connected job-alert addresses (lowercase): an alert sent to one is queued for this user
+    alert_emails: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+
+# ---------------------------------------------------------------------------
 # job_posting
 # ---------------------------------------------------------------------------
 
@@ -69,6 +94,9 @@ class ApplicationRun(Base):
     job_posting_id: Mapped[uuid.UUID] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("job_posting.id"), nullable=False
     )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("app_user.id"), nullable=False
+    )
     job_url: Mapped[str] = mapped_column(String, nullable=False)
     status: Mapped[str] = mapped_column(String, default="PENDING")
     # yahbah.run_state.RunStatus (docs/wiki/contracts/run-lifecycle.md §1); written only by the run's
@@ -113,12 +141,13 @@ class ApplicationRun(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
-        # One active run per posting (contract §7)
-        Index("uq_application_run_active_posting", "job_posting_id", unique=True,
+        # One active run per posting and user (contract §7)
+        Index("uq_application_run_active_posting", "user_id", "job_posting_id", unique=True,
               postgresql_where=text("status IN ('PENDING', 'RUNNING', 'AWAITING_REVIEW')")),
     )
 
     job_posting: Mapped[JobPosting] = relationship(back_populates="runs")
+    user: Mapped[AppUser] = relationship()
     steps: Mapped[list["ApplicationStep"]] = relationship(
         back_populates="run", cascade="all, delete-orphan", order_by="ApplicationStep.created_at"
     )
@@ -222,6 +251,9 @@ class ScheduledJob(Base):
         PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
     job_url: Mapped[str] = mapped_column(String, nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("app_user.id"), nullable=False
+    )
     source: Mapped[str] = mapped_column(String, nullable=False)
     # "linkedin" | "indeed" | "glassdoor" | "greenhouse" | "other"
     title: Mapped[str | None] = mapped_column(String)
@@ -255,7 +287,7 @@ class ScheduledJob(Base):
 
 
 # ---------------------------------------------------------------------------
-# submission_claim — one per posting that may have been submitted (contract §6)
+# submission_claim — one per user and posting that may have been submitted (contract §6)
 # ---------------------------------------------------------------------------
 
 class SubmissionClaim(Base):
@@ -265,6 +297,9 @@ class SubmissionClaim(Base):
 
     __tablename__ = "submission_claim"
 
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("app_user.id"), primary_key=True
+    )
     posting_key: Mapped[str] = mapped_column(String, primary_key=True)  # batch 1: str(job_posting_id)
     run_id: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("application_run.id", ondelete="SET NULL")
@@ -299,6 +334,9 @@ class ApplicantProfile(Base):
     id: Mapped[uuid.UUID] = mapped_column(
         PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("app_user.id"), nullable=False
+    )
     full_name: Mapped[str] = mapped_column(String, nullable=False)
     email: Mapped[str] = mapped_column(String, nullable=False)
     phone: Mapped[str] = mapped_column(String, nullable=False)
@@ -318,3 +356,9 @@ class ApplicantProfile(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
+
+    __table_args__ = (
+        Index("uq_applicant_profile_user", "user_id", unique=True),  # one profile per user
+    )
+
+    user: Mapped[AppUser] = relationship()

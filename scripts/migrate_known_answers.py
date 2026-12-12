@@ -1,35 +1,36 @@
 """
-One-time migration: config/personal.yaml's flat `known_answers:` map -> a draft typed `facts:` list.
+One-time migration: a user's personal.yaml flat `known_answers:` map -> a draft typed `facts:` list.
 
-  uv run python scripts/migrate_known_answers.py           # writes config/personal.facts-draft.yaml
-  uv run python scripts/migrate_known_answers.py --force   # overwrites an existing draft
+  uv run python scripts/migrate_known_answers.py               # the active user's config/users/<slug>/personal.yaml
+  uv run python scripts/migrate_known_answers.py --user SLUG   # another user's
+  uv run python scripts/migrate_known_answers.py --force       # overwrites an existing draft
 
-The draft sits next to personal.yaml (gitignored like it); personal.yaml itself is never written.
-Review the draft (each fact's kind, data_type, jurisdiction, description and guidance are guessed
-from the old key name), move its facts: list into personal.yaml and delete known_answers: there.
+The draft (personal.facts-draft.yaml) sits next to personal.yaml (gitignored like it); personal.yaml itself is
+never written. Review the draft (each fact's kind, data_type, jurisdiction, description and guidance are
+guessed from the old key name), move its facts: list into personal.yaml and delete known_answers: there.
 Until then YahBah refuses to answer applications. Only counts and fact ids are printed, never values.
 
 The key-name rules below live only in this tool: at runtime nothing types a fact by its id or kind.
 """
 import argparse
+import asyncio
 import re
 import sys
-from pathlib import Path
 from typing import Any
 
 import yaml
 from pydantic import ValidationError
 
-from yahbah.config import settings
+from yahbah.config import get_active_user_slug, personal_path
 from yahbah.llm.facts import Fact, is_placeholder
 
 DRAFT_NAME = "personal.facts-draft.yaml"
 
 HEADER = """\
-# Draft typed facts, migrated from config/personal.yaml's known_answers: by
+# Draft typed facts, migrated from personal.yaml's known_answers: by
 # scripts/migrate_known_answers.py. Kinds, data types, jurisdictions, descriptions and guidance were
 # guessed from the old key names: review every entry (# REVIEW / # PLACEHOLDER mark the ones that
-# need it most), fix or delete it, then move the facts: list below into config/personal.yaml and
+# need it most), fix or delete it, then move the facts: list below into the personal.yaml next to it and
 # delete known_answers: there. Edits to personal.yaml apply to the next run.
 facts:
 """
@@ -196,9 +197,10 @@ def fact_yaml(fact: Fact) -> str:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--force", action="store_true", help="overwrite an existing draft")
+    ap.add_argument("--user", help="the user's slug (default: the active user)")
     args = ap.parse_args(argv)
 
-    personal = Path(settings.personal_path)
+    personal = personal_path(args.user or asyncio.run(get_active_user_slug()))
     draft = personal.with_name(DRAFT_NAME)
     legacy = (yaml.safe_load(personal.read_text()) or {}).get("known_answers") or {}
     if not legacy:
@@ -220,7 +222,7 @@ def main(argv: list[str] | None = None) -> int:
             chunks.append("# REVIEW: kind guessed from the key name\n")
         if retyped:
             chunks.append("# REVIEW: the value doesn't fit the guessed data_type; kept as text\n")
-        if is_placeholder(fact.value):
+        if is_placeholder(fact.value, fact.data_type):
             placeholders.append(fact.id)
             chunks.append("# PLACEHOLDER: replace or delete\n")
         chunks.append(fact_yaml(fact))

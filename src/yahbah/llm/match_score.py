@@ -1,7 +1,9 @@
 """
-How well the applicant matches a job (22-99%), from the profile summary, the stored salary
-expectation and the job description: one driver call.
+How well the applicant matches a job (22-99%), from the profile summary, the salary expectation stored
+in the user's personal.yaml and the job description: one driver call.
 """
+from pathlib import Path
+
 from pydantic import BaseModel
 
 from yahbah.config import load_prompts_config
@@ -16,9 +18,10 @@ class _MatchScoreResponse(BaseModel):
     match_rationale: str
 
 
-async def compute_match_score(profile_summary: str, job_description: str) -> tuple[int, str]:
-    """Score how well the applicant matches the job (22-99%)."""
-    salary_info = yaml_fact_value("salary_expectation") or "Not specified"
+async def compute_match_score(profile_summary: str, job_description: str, *,
+                              personal_path: Path) -> tuple[int, str]:
+    """Score how well the applicant (whose personal.yaml is personal_path) matches the job (22-99%)."""
+    salary_info = yaml_fact_value("salary_expectation", personal_path) or "Not specified"
     user_prompt = (
         f"APPLICANT PROFILE:\n{profile_summary}\n\n"
         f"APPLICANT SALARY EXPECTATION: {salary_info}\n\n"

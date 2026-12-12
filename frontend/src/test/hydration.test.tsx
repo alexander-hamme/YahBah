@@ -7,10 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ApplicationsPage from "@/app/applications/page";
 import ReviewPage from "@/app/review/page";
 import { makeQueryClient } from "@/components/providers";
-import { REVIEW_QUEUE_KEY, RUNTIME_SETTINGS_KEY } from "@/lib/queries";
+import { REVIEW_QUEUE_KEY, USERS_KEY, runtimeSettingsKey } from "@/lib/queries";
 import { makeListItem } from "@/test/fixtures";
 import { setLocation } from "@/test/navigation";
-import { mockApi, SETTINGS_REVIEW } from "@/test/render";
+import { mockApi, SETTINGS_REVIEW, TEST_USER } from "@/test/render";
 
 // SSR + hydration of whole pages. The server renders with an empty cache; on the client,
 // components outside a page's Suspense boundary (the nav badges, the mode control) can
@@ -26,7 +26,8 @@ const QUEUE = { items: [makeListItem({ run_id: "run-1" })], total: 1, page: 1, p
 function prefilled(): QueryClient {
   const client = makeQueryClient();
   client.setQueryData(["application-stats"], STATS);
-  client.setQueryData(RUNTIME_SETTINGS_KEY, SETTINGS_REVIEW);
+  client.setQueryData(USERS_KEY, { users: [TEST_USER], active_user_id: TEST_USER.id });
+  client.setQueryData(runtimeSettingsKey(TEST_USER.id), SETTINGS_REVIEW);
   client.setQueryData(REVIEW_QUEUE_KEY, QUEUE);
   return client;
 }

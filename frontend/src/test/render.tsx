@@ -23,14 +23,29 @@ export interface ApiCall {
   body: unknown;
 }
 
-type Reply = { status?: number; body: unknown };
-type Handler = Reply | ((call: ApiCall) => Reply);
+export type Reply = { status?: number; body: unknown };
+/** A reply, or a function of the call returning one (a promise delays the response until it settles). */
+type Handler = Reply | ((call: ApiCall) => Reply | Promise<Reply>);
+
+/** The one user `mockApi` reports unless a test mocks GET /users: every page acts for an active user. */
+export const TEST_USER = {
+  id: "u-test",
+  slug: "default",
+  name: "Test User",
+  alert_emails: [],
+  created_at: "2026-01-01T00:00:00Z",
+} as const;
 
 /**
  * Stub fetch for `/api/...` calls. Keys are "METHOD /path" (query string ignored unless the key
- * has one). Unmatched calls fail the test with a 599 so they're easy to spot.
+ * has one). Unmatched calls fail the test with a 599 so they're easy to spot. GET /users
+ * answers with `TEST_USER` active unless the test mocks it.
  */
 export function mockApi(handlers: Record<string, Handler>) {
+  const withUser: Record<string, Handler> = {
+    "GET /users": { body: { users: [TEST_USER], active_user_id: TEST_USER.id } },
+    ...handlers,
+  };
   const calls: ApiCall[] = [];
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), "http://localhost");
@@ -39,10 +54,10 @@ export function mockApi(handlers: Record<string, Handler>) {
     const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
     const call = { method, path: path + url.search, body };
     calls.push(call);
-    const handler = handlers[`${method} ${path}${url.search}`] ?? handlers[`${method} ${path}`];
+    const handler = withUser[`${method} ${path}${url.search}`] ?? withUser[`${method} ${path}`];
     const reply: Reply = handler
       ? typeof handler === "function"
-        ? handler(call)
+        ? await handler(call)
         : handler
       : { status: 599, body: { detail: { code: "unmocked", message: `${method} ${path}` } } };
     return new Response(JSON.stringify(reply.body), {

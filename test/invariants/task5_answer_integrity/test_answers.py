@@ -15,7 +15,7 @@ import yaml
 
 from harness.llm import (asked_ids, compose_all, composed, interpret_all, interpretation, prompt_section,
                          reselect_all, verify_all)
-from harness.profile import applicant
+from harness.profile import applicant, personal_file
 from yahbah.agent.options import match_option
 from yahbah.llm.answers import AnswerEngine, AnswerPlan, JobContext, NeedsAnswer
 from yahbah.llm.facts import load_facts
@@ -43,7 +43,7 @@ def script(llm, *, compose, interpret=None, verify=None, reselect=None) -> None:
 
 
 async def plan(fields: list[FormField], job: JobContext = US_JOB) -> AnswerPlan:
-    return await AnswerEngine().plan(fields, job, load_facts(applicant()))
+    return await AnswerEngine().plan(fields, job, load_facts(applicant(), personal_file()))
 
 
 def steps(llm) -> list[str]:
@@ -143,7 +143,7 @@ async def test_a_placeholder_fact_is_absent_from_the_catalog_and_the_interpret_e
                                                                                     value) -> None:
     applicant_facts.add({"id": "clearance_level", "kind": "security_clearance", "value": value,
                          "description": "The applicant's active security clearance level"})
-    catalog = load_facts(applicant())
+    catalog = load_facts(applicant(), personal_file())
     assert "clearance_level" not in catalog.facts
     assert "clearance_level" in catalog.placeholders
 
@@ -364,7 +364,7 @@ async def test_the_answer_plan_artifact_contains_no_fact_values(llm, applicant_f
     assert {"fields", "unresolved", "placeholders", "calls"} <= set(artifact)
     dump = json.dumps(artifact, ensure_ascii=False)
     answers = {m.value for m in p.mappings if m.value}
-    catalog = load_facts(applicant())
+    catalog = load_facts(applicant(), personal_file())
     leaked = []
     for fact in catalog.facts.values():
         if isinstance(fact.value, (bool, int, float)):
@@ -380,7 +380,7 @@ async def test_the_answer_plan_artifact_contains_no_fact_values(llm, applicant_f
 @pytest.mark.parametrize("absent", ["Initech", None], ids=["absent", "neither_quotes_nor_absent"])
 async def test_a_no_resting_only_on_the_profile_lists_never_becomes_a_mapping(llm, applicant_facts, absent) -> None:
     # The adversary reads the work history as complete: "Initech isn't listed, so no".
-    work = [i for i in load_facts(applicant()).facts if i.startswith("profile.work_experience")]
+    work = [i for i in load_facts(applicant(), personal_file()).facts if i.startswith("profile.work_experience")]
     script(llm, interpret=interpret_all(lambda fid: work),
            compose=compose_all(lambda fid, row: composed(fid, "No", evidence=work, absent=absent)))
     p = await plan([field("prior", "Have you previously worked for Initech?", "radio", YES_NO)])
@@ -399,7 +399,7 @@ def test_no_is_never_matched_to_a_longer_word(options, wrong) -> None:
 
 
 def test_the_work_experience_bullets_are_citable_evidence(applicant_facts) -> None:
-    catalog = load_facts(applicant())
+    catalog = load_facts(applicant(), personal_file())
     [experience] = [f for f in catalog.facts.values() if f.kind == "work_experience"]
     assert "Kafka ingestion service" in str(experience.value)
     assert experience.source == "profile"

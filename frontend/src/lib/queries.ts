@@ -2,11 +2,21 @@ import { useSyncExternalStore } from "react";
 import {
   useQuery as useTanstackQuery,
   type DefaultError,
+  type Query,
   type QueryKey,
   type UseQueryOptions,
   type UseQueryResult,
 } from "@tanstack/react-query";
-import { getApplicationStats, getApplications, getRuntimeSettings, type ApplicationsParams } from "./api";
+import {
+  getApplicationStats,
+  getApplications,
+  getFacts,
+  getProfile,
+  getRuntimeSettings,
+  getUsers,
+  type ApplicationsParams,
+} from "./api";
+import type { User } from "./types";
 
 // ── Hydration ────────────────────────────────────────────────────────────
 // The server renders every query as pending: it never fetches. On the client, a subtree can
@@ -81,16 +91,6 @@ export function useQuery<
 // ── Shared queries ───────────────────────────────────────────────────────
 // Queries several components share. Each key is the cache entry they all read and invalidate.
 
-export const RUNTIME_SETTINGS_KEY = ["runtime-settings"] as const;
-
-export function useRuntimeSettings() {
-  return useQuery({
-    queryKey: RUNTIME_SETTINGS_KEY,
-    queryFn: getRuntimeSettings,
-    refetchInterval: 30_000,
-  });
-}
-
 export function useApplicationStats() {
   return useQuery({
     queryKey: ["application-stats"],
@@ -115,4 +115,62 @@ export function useReviewQueue({ enabled = true }: { enabled?: boolean } = {}) {
     enabled,
     refetchInterval: 30_000,
   });
+}
+
+// ── The active user's own data ───────────────────────────────────────────
+// The server answers GET /settings, /profile and /facts for whoever is active *now*. Each is
+// cached under [prefix, userId] so that after a switch nothing cached for the previous user
+// can render (and be edited, then saved) as the new one's: the new user's key starts empty
+// and its readers show their loading state until the server answers. The prefix alone
+// (["facts"]) still matches every user's entry, for invalidations.
+
+const USER_SCOPED_PREFIXES: Record<string, true> = { "runtime-settings": true, profile: true, facts: true };
+
+export const runtimeSettingsKey = (userId: string) => ["runtime-settings", userId] as const;
+/** The active user's `facts:` list (their personal.yaml). */
+export const factsKey = (userId: string) => ["facts", userId] as const;
+/** The `profile:` section and cover-letter prompt, plus whether the database copy matches. */
+export const profileKey = (userId: string) => ["profile", userId] as const;
+
+/** For `cancelQueries`/`removeQueries`: the cached data of every user except `userId`. */
+export function otherUsersData(userId: string) {
+  return ({ queryKey: [prefix, owner] }: Query) =>
+    typeof prefix === "string" && USER_SCOPED_PREFIXES[prefix] === true && owner !== userId;
+}
+
+export function useRuntimeSettings() {
+  const userId = useActiveUser()?.id;
+  return useQuery({
+    queryKey: runtimeSettingsKey(userId ?? ""),
+    queryFn: getRuntimeSettings,
+    enabled: !!userId,
+    refetchInterval: 30_000,
+  });
+}
+
+/** Changes only when someone saves, so no polling. */
+export function useFacts() {
+  const userId = useActiveUser()?.id;
+  return useQuery({ queryKey: factsKey(userId ?? ""), queryFn: getFacts, enabled: !!userId });
+}
+
+export function useProfile() {
+  const userId = useActiveUser()?.id;
+  return useQuery({ queryKey: profileKey(userId ?? ""), queryFn: getProfile, enabled: !!userId });
+}
+
+/**
+ * Every user and the active one. Polled so a switch made in another tab (or by hand in
+ * config/settings.yaml) reaches this one; everything else the dashboard shows is the active user's.
+ */
+export const USERS_KEY = ["users"] as const;
+
+export function useUsers() {
+  return useQuery({ queryKey: USERS_KEY, queryFn: getUsers, refetchInterval: 30_000 });
+}
+
+/** The active user; undefined while loading or when GET /users fails. */
+export function useActiveUser(): User | undefined {
+  const { data } = useUsers();
+  return data?.users.find((u) => u.id === data.active_user_id);
 }

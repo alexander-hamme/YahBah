@@ -144,7 +144,11 @@ export default function ApplicationDetailPage({
 
       {run.failure_reason === "needs_answer" && (
         // undefined while the artifact list loads; a failed list reads as "couldn't load"
-        <UnansweredQuestions artifacts={artifacts ?? (artifactsFailed ? [] : undefined)} runId={id} />
+        <UnansweredQuestions
+          artifacts={artifacts ?? (artifactsFailed ? [] : undefined)}
+          runId={id}
+          canRetry={run.actions.includes("retry")}
+        />
       )}
 
       {run.job_posting && (

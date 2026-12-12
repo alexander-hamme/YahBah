@@ -44,6 +44,12 @@ def offline_urls(monkeypatch):
     monkeypatch.setattr(jobs_route, "normalize_job_url", unchanged)  # redirect-following fetch: offline here
 
 
+@pytest.fixture(autouse=True)
+async def _profile(db):
+    """The active (default) user's profile row: POST /jobs and retry refuse to start a run without one."""
+    await db.seed_profile()
+
+
 def artifact_file(tmp_path, name: str, content) -> str:
     path = tmp_path / name
     path.write_text(content if isinstance(content, str) else json.dumps(content))
@@ -227,7 +233,7 @@ async def test_confirm_submitted_completes_and_keeps_the_job_blocked(db) -> None
     assert resp.status_code == 200, resp.text
     assert (body["status"], body["outcome"], body["failure_reason"]) == ("COMPLETED", "submitted", None)
     async with db.session() as session:
-        assert (await possibly_applied(session, posting)).reason == "completed"
+        assert (await possibly_applied(session, await db.default_user_id(), posting)).reason == "completed"
 
 
 # ── delete ────────────────────────────────────────────────────────────────────

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import yaml
 
-# The applicant's typed facts (config/personal.yaml `facts:`), read by the answer engine.
+# The applicant's typed facts (the default user's personal.yaml `facts:`), read by the answer engine.
 SYNTHETIC_FACTS: list[dict] = [
     {"id": "citizenship_us", "kind": "citizenship", "value": "US Citizen", "sensitivity": "legal",
      "jurisdiction": "US", "description": "The applicant's citizenship"},
@@ -54,7 +54,7 @@ def applicant(**overrides) -> SimpleNamespace:
 
 
 def personal_yaml(facts: list[dict] | None = None) -> str:
-    """config/personal.yaml-shaped content for the synthetic applicant."""
+    """personal.yaml-shaped content for the synthetic applicant."""
     return yaml.safe_dump({
         "facts": copy.deepcopy(SYNTHETIC_FACTS if facts is None else facts),
         "profile": {"education": EDUCATION},
@@ -65,3 +65,11 @@ def write_personal(path: Path, facts: list[dict] | None = None) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(personal_yaml(facts))
     return path
+
+
+def personal_file() -> Path:
+    """The default user's personal.yaml (config.personal_path("default")): the applicant_facts fixture's file
+    in a test that uses it, else the session's synthetic one."""
+    from yahbah.config import DEFAULT_USER_SLUG, personal_path
+
+    return personal_path(DEFAULT_USER_SLUG)

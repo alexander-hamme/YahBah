@@ -89,7 +89,7 @@ async def test_a_failure_after_the_claim_ends_submit_uncertain_and_blocks_the_jo
     assert "FAILED" not in await db.statuses_seen(run_id)
     assert len(workflows.stubs.calls_to("submit_activity", run_id)) == 1  # never retried
     async with db.session() as session:
-        assert (await possibly_applied(session, row["job_posting_id"])).run_id == run_id
+        assert (await possibly_applied(session, row["user_id"], row["job_posting_id"])).run_id == run_id
 
 
 async def test_a_failure_before_the_claim_ends_failed_with_its_reason(workflows, db, runtime_settings):

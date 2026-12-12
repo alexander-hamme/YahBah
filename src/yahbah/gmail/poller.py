@@ -18,7 +18,7 @@ from loguru import logger
 from sqlalchemy import select
 
 from yahbah.config import settings, get_runtime_settings
-from yahbah.db.models import ApplicationRun, ApplicationStatusUpdate, GmailCheckpoint
+from yahbah.db.models import ApplicantProfile, ApplicationRun, ApplicationStatusUpdate, GmailCheckpoint
 from yahbah.db.session import AsyncSessionLocal
 from yahbah.gmail.client import GmailClient, InvalidHistoryIdError
 from yahbah.gmail.parser import classify_status_email, get_body_parts
@@ -175,23 +175,20 @@ async def _update_checkpoint(history_id: str) -> None:
 
 async def _search_since_oldest_run(gmail: GmailClient) -> list[dict]:
     """
-    Search for emails to the profile address (both base and +alias)
+    Search for emails to every user's profile address (both base and +alias)
     going back to the oldest submitted application's timestamp.
     Used for first-run backfill and when the history checkpoint expires.
     """
     from sqlalchemy import func as sa_func
-    from yahbah.config import load_prompts_config
 
-    base_email = load_prompts_config().get("profile", {}).get("email", "")
-    if not base_email or "@" not in base_email:
-        return []
-
-    # Find the oldest application's created_at timestamp
     async with AsyncSessionLocal() as session:
-        result = await session.execute(
-            select(sa_func.min(ApplicationRun.created_at))
-        )
-        oldest = result.scalar_one_or_none()
+        emails = (await session.execute(select(ApplicantProfile.email))).scalars().all()
+        # Find the oldest application's created_at timestamp
+        oldest = (await session.execute(select(sa_func.min(ApplicationRun.created_at)))).scalar_one_or_none()
+
+    base_emails = sorted({e.strip().lower() for e in emails if e and "@" in e})
+    if not base_emails:
+        return []
 
     if oldest is None:
         logger.info("[status-poller] No applications found — nothing to backfill")
@@ -202,13 +199,15 @@ async def _search_since_oldest_run(gmail: GmailClient) -> list[dict]:
         f"{oldest.strftime('%b %d, %Y %I:%M %p')}"
     )
     epoch = int(oldest.timestamp())
-    local, domain = base_email.split("@", 1)
 
     # Search for emails to both the base address and any +alias variants
-    queries = [
-        f"to:{base_email} after:{epoch}",
-        f"to:{local}+*@{domain} after:{epoch}",
-    ]
+    queries: list[str] = []
+    for base_email in base_emails:
+        local, domain = base_email.split("@", 1)
+        queries += [
+            f"to:{base_email} after:{epoch}",
+            f"to:{local}+*@{domain} after:{epoch}",
+        ]
 
     seen_ids: set[str] = set()
     messages: list[dict] = []
@@ -289,7 +288,9 @@ async def _process_message(
         )
         return False
 
-    # Fallback: match by company name from the LLM classification
+    # Fallback: match by company name from the LLM classification. Not scoped to a user: it
+    # picks the most recent matching run of any user (documented limitation; the +alias match
+    # above is per run and therefore per user).
     if run_id is None and classification.company_name:
         run_id = await _match_by_company(classification.company_name)
 

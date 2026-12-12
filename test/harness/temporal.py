@@ -286,9 +286,14 @@ class Workflows:
         self.task_queue = task_queue
 
     async def enqueue(self, url: str | None = None, **kwargs) -> uuid.UUID:
-        """A run created the way POST /jobs creates one (yahbah.jobs.submit_job_for_application)."""
+        """A run created the way POST /jobs creates one (yahbah.jobs.submit_job_for_application), by default for
+        the default user (given the synthetic profile row if they have none, as POST /jobs requires one)."""
         from yahbah.jobs import submit_job_for_application
 
+        if "user_id" not in kwargs:
+            kwargs["user_id"] = await self.db.default_user_id()
+            if await self.db.fetchone("SELECT id FROM applicant_profile WHERE user_id = :u", u=kwargs["user_id"]) is None:
+                await self.db.seed_profile(user_id=kwargs["user_id"])
         url = url or f"https://jobs.harness.example/acme/{uuid.uuid4().hex[:10]}"
         run_id = await call_with_supported(submit_job_for_application, url, self.client,
                                            **{"origin": "manual", **kwargs})

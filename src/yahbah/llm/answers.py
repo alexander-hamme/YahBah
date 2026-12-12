@@ -98,6 +98,7 @@ class Unresolved:
     reason: str              # one sentence, no fact values
     requested_info: str      # what the applicant should store ("" if n/a)
     fact_template: str       # YAML skeleton for missing_fact / unsupported, else ""
+    options: list[str] = field(default_factory=list)  # the form field's options (page text, no fact values)
 
 
 @dataclass
@@ -709,7 +710,7 @@ class _Planning:
         s.reason = reason
         s.unresolved = Unresolved(key=s.key, label=s.f.label, type=s.f.field_type, required=s.f.required,
                                   status=status, reason=reason, requested_info=requested_info,
-                                  fact_template=fact_template)
+                                  fact_template=fact_template, options=list(s.f.options or []))
         self._finish(s, "unresolved", None if s.f.required else self._mapping(s, "skip"))
 
     def _diagnostics(self, s: _Slot) -> dict:

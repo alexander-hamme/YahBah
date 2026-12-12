@@ -215,6 +215,9 @@ class TestDB:
             self._columns[table] = {r["column_name"] for r in rows}
         return self._columns[table]
 
+    # Tables whose rows belong to a user: a seed without user_id belongs to the default user.
+    _USER_TABLES = frozenset({"application_run", "scheduled_job", "applicant_profile", "submission_claim"})
+
     async def insert(self, table: str, **values) -> dict:
         present = await self.columns(table)
         if not present:
@@ -222,10 +225,27 @@ class TestDB:
         missing = sorted(set(values) - present)
         if missing:
             raise SchemaNotReady(f"{table}.{', '.join(missing)} does not exist yet (contract §9, migration 0018/0019)")
+        if table in self._USER_TABLES and "user_id" not in values:
+            values["user_id"] = await self.default_user_id()
         cols = ", ".join(values)
         params = ", ".join(f":{k}" for k in values)
         result = await self.execute(f"INSERT INTO {table} ({cols}) VALUES ({params}) RETURNING *", **values)
         return dict(result.one()._mapping)
+
+    async def seed_user(self, slug: str = "default", name: str = "Default", alert_emails=()) -> uuid.UUID:
+        """The app_user row with this slug (created if absent; an existing row is returned unchanged)."""
+        import json
+
+        row = await self.fetchone("SELECT id FROM app_user WHERE slug = :slug", slug=slug)
+        if row is not None:
+            return row["id"]
+        return (await self.insert("app_user", id=uuid.uuid4(), slug=slug, name=name,
+                                  alert_emails=json.dumps(list(alert_emails)),
+                                  created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc)))["id"]
+
+    async def default_user_id(self) -> uuid.UUID:
+        """The "default" user (the active user when none is set), created on first use."""
+        return await self.seed_user()
 
     async def seed_posting(self, url: str | None = None, **values) -> uuid.UUID:
         url = url or f"https://jobs.harness.example/acme/{uuid.uuid4().hex[:8]}"
@@ -234,6 +254,7 @@ class TestDB:
         return (await self.insert("job_posting", **{**defaults, **values}))["id"]
 
     async def seed_run(self, posting_id: uuid.UUID | None = None, *, status: str = "PENDING", **values) -> uuid.UUID:
+        """A run of `user_id` (default: the default user)."""
         if posting_id is None:
             posting_id = await self.seed_posting()
         posting = await self.fetchone("SELECT url FROM job_posting WHERE id = :id", id=posting_id)
@@ -243,14 +264,17 @@ class TestDB:
                     "temporal_workflow_id": f"application-{run_id}", "created_at": now, "updated_at": now}
         return (await self.insert("application_run", **{**defaults, **values}))["id"]
 
-    async def seed_profile(self, **overrides) -> uuid.UUID:
-        """The synthetic applicant (harness.profile) as the ApplicantProfile row the activities load."""
+    async def seed_profile(self, *, user_id: uuid.UUID | None = None, **overrides) -> uuid.UUID:
+        """The synthetic applicant (harness.profile) as `user_id`'s ApplicantProfile row (default: the default
+        user), which the activities load."""
         from harness.profile import applicant
         from yahbah.db.models import ApplicantProfile
 
+        user_id = user_id or await self.default_user_id()
         fields = vars(applicant(**overrides))
         async with self.Session() as session:
-            row = ApplicantProfile(**{k: v for k, v in fields.items() if hasattr(ApplicantProfile, k)})
+            row = ApplicantProfile(user_id=user_id,
+                                   **{k: v for k, v in fields.items() if hasattr(ApplicantProfile, k)})
             session.add(row)
             await session.commit()
             return row.id

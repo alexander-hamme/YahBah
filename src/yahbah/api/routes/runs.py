@@ -14,6 +14,7 @@ POST   /runs/{id}/confirm-not-submitted    — resolve SUBMIT_UNCERTAIN as not s
 POST   /runs/bulk-delete                   — delete runs that allow it
 DELETE /runs/{id}                          — delete a run that allows it
 
+Every route works on the active user's runs only (api/deps.current_user); another user's run is 404.
 Routes never write a run's status (contract §1): approve, reject and cancel go through the workflow,
 retry creates a new run. The exceptions are fenced on the expected status: resolving an uncertain
 run, and reconciling an in-flight run whose workflow no longer exists. Which actions a run allows
@@ -32,12 +33,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from temporalio.service import RPCError, RPCStatusCode
 
+from yahbah.api.deps import current_user
 from yahbah.api.errors import api_error, enqueue_refused
 from yahbah.db.models import (
-    ApplicationArtifact, ApplicationRun, ApplicationStatusUpdate, ApplicationStep, SubmissionClaim,
+    ApplicationArtifact, ApplicationRun, ApplicationStatusUpdate, ApplicationStep, AppUser, SubmissionClaim,
 )
 from yahbah.db.session import get_session
-from yahbah.jobs import AlreadyApplied, RunInFlight, submit_job_for_application
+from yahbah.jobs import AlreadyApplied, ProfileMissing, RunInFlight, submit_job_for_application
 from yahbah.run_state import IN_FLIGHT, Action, allowed_actions, derive_outcome, posting_key
 
 router = APIRouter()
@@ -186,14 +188,21 @@ def _actions(run: ApplicationRun) -> list[Action]:
     return allowed_actions(run.status, run.submission_mode, run.submit_attempted_at)
 
 
-async def _load(session: AsyncSession, run_id: str) -> ApplicationRun:
+async def _load(session: AsyncSession, user: AppUser, run_id: str) -> ApplicationRun:
+    """The active user's run; another user's run is "not found" too."""
     run = (await session.execute(
-        select(ApplicationRun).where(ApplicationRun.id == _run_id(run_id))
+        select(ApplicationRun).where(ApplicationRun.id == _run_id(run_id), ApplicationRun.user_id == user.id)
         .options(selectinload(ApplicationRun.job_posting))
     )).scalar_one_or_none()
     if run is None:
         raise api_error(404, "run_not_found", "Run not found")
     return run
+
+
+async def _check_owned(session: AsyncSession, user: AppUser, uid: uuid.UUID) -> None:
+    run = await session.get(ApplicationRun, uid)
+    if run is None or run.user_id != user.id:
+        raise api_error(404, "run_not_found", "Run not found")
 
 
 def _require(run: ApplicationRun, action: Action, code: str = "action_not_allowed") -> None:
@@ -302,17 +311,19 @@ def _read_rows(artifact: ApplicationArtifact | None) -> list[dict]:
 async def get_run(
     run_id: str,
     session: AsyncSession = Depends(get_session),
+    user: AppUser = Depends(current_user),
 ) -> RunResponse:
-    return _run_response(await _load(session, run_id))
+    return _run_response(await _load(session, user, run_id))
 
 
 @router.get("/{run_id}/review", response_model=ReviewResponse)
 async def get_review(
     run_id: str,
     session: AsyncSession = Depends(get_session),
+    user: AppUser = Depends(current_user),
 ) -> ReviewResponse:
     """The evidence of the run's current review round (or its last one, once the review is over)."""
-    run = await _load(session, run_id)
+    run = await _load(session, user, run_id)
     if run.review_round is None:
         raise api_error(409, "not_awaiting_review", "This run has not been in review", run.id)
     artifacts = (await session.execute(
@@ -350,11 +361,10 @@ async def get_review(
 async def get_steps(
     run_id: str,
     session: AsyncSession = Depends(get_session),
+    user: AppUser = Depends(current_user),
 ) -> list[StepResponse]:
     uid = _run_id(run_id)
-    run = await session.get(ApplicationRun, uid)
-    if run is None:
-        raise api_error(404, "run_not_found", "Run not found")
+    await _check_owned(session, user, uid)
 
     result = await session.execute(
         select(ApplicationStep)
@@ -380,11 +390,10 @@ async def get_steps(
 async def get_artifacts(
     run_id: str,
     session: AsyncSession = Depends(get_session),
+    user: AppUser = Depends(current_user),
 ) -> list[ArtifactResponse]:
     uid = _run_id(run_id)
-    run = await session.get(ApplicationRun, uid)
-    if run is None:
-        raise api_error(404, "run_not_found", "Run not found")
+    await _check_owned(session, user, uid)
 
     result = await session.execute(
         select(ApplicationArtifact)
@@ -409,11 +418,10 @@ async def get_artifacts(
 async def get_status_updates(
     run_id: str,
     session: AsyncSession = Depends(get_session),
+    user: AppUser = Depends(current_user),
 ) -> list[StatusUpdateResponse]:
     uid = _run_id(run_id)
-    run = await session.get(ApplicationRun, uid)
-    if run is None:
-        raise api_error(404, "run_not_found", "Run not found")
+    await _check_owned(session, user, uid)
 
     result = await session.execute(
         select(ApplicationStatusUpdate)
@@ -443,15 +451,17 @@ async def get_status_updates(
 async def bulk_delete_runs(
     body: BulkDeleteRequest,
     session: AsyncSession = Depends(get_session),
+    user: AppUser = Depends(current_user),
 ) -> BulkDeleteResponse:
     if body.run_ids:
         uids = [_run_id(rid) for rid in body.run_ids]
         runs = (await session.execute(
-            select(ApplicationRun).where(ApplicationRun.id.in_(uids))
+            select(ApplicationRun).where(ApplicationRun.id.in_(uids), ApplicationRun.user_id == user.id)
         )).scalars().all()
     elif body.status:
         runs = (await session.execute(
-            select(ApplicationRun).where(ApplicationRun.status == body.status.upper())
+            select(ApplicationRun).where(ApplicationRun.status == body.status.upper(),
+                                         ApplicationRun.user_id == user.id)
         )).scalars().all()
     else:
         raise api_error(400, "missing_selection", "Provide run_ids or status")
@@ -469,9 +479,10 @@ async def approve_run(
     body: ReviewDecision,
     request: Request,
     session: AsyncSession = Depends(get_session),
+    user: AppUser = Depends(current_user),
 ) -> ActionResponse:
     """Approve exactly what review round `review_round` showed; the workflow re-fills it and submits."""
-    run = await _load(session, run_id)
+    run = await _load(session, user, run_id)
     _require(run, "approve", "not_awaiting_review")
     if body.review_round != run.review_round:
         raise api_error(409, "stale_review_round",
@@ -486,8 +497,9 @@ async def reject_run(
     body: ReviewRejection,
     request: Request,
     session: AsyncSession = Depends(get_session),
+    user: AppUser = Depends(current_user),
 ) -> ActionResponse:
-    run = await _load(session, run_id)
+    run = await _load(session, user, run_id)
     _require(run, "reject", "not_awaiting_review")
     if body.review_round != run.review_round:
         raise api_error(409, "stale_review_round",
@@ -501,9 +513,10 @@ async def cancel_run(
     run_id: str,
     request: Request,
     session: AsyncSession = Depends(get_session),
+    user: AppUser = Depends(current_user),
 ) -> ActionResponse:
     """Ask the workflow to cancel; it closes the browser and writes CANCELLED (or SUBMIT_UNCERTAIN)."""
-    run = await _load(session, run_id)
+    run = await _load(session, user, run_id)
     _require(run, "cancel")
     try:
         await _temporal(request).get_workflow_handle(run.temporal_workflow_id).cancel()
@@ -522,10 +535,11 @@ async def retry_run(
     run_id: str,
     request: Request,
     session: AsyncSession = Depends(get_session),
+    user: AppUser = Depends(current_user),
 ) -> ActionResponse:
     """A new run for the same job, linked to this one, in the current submission mode (contract §7).
     The original run, its alias and its evidence stay as they are."""
-    run = await _load(session, run_id)
+    run = await _load(session, user, run_id)
     _require(run, "retry")
     temporal = _temporal(request)
     if run.temporal_workflow_id:  # e.g. a row closed by reconciliation whose workflow lives on
@@ -539,8 +553,8 @@ async def retry_run(
     try:
         new_id = await submit_job_for_application(
             run.job_posting.url if run.job_posting else run.job_url, temporal,
-            origin=run.origin or "manual", retry_of_run_id=run.id)
-    except (AlreadyApplied, RunInFlight) as exc:
+            user_id=run.user_id, origin=run.origin or "manual", retry_of_run_id=run.id)
+    except (AlreadyApplied, RunInFlight, ProfileMissing) as exc:
         raise enqueue_refused(exc) from exc
     except Exception as exc:
         raise api_error(503, "temporal_unavailable", f"Failed to start workflow: {exc}", run.id) from exc
@@ -551,9 +565,10 @@ async def retry_run(
 async def confirm_submitted(
     run_id: str,
     session: AsyncSession = Depends(get_session),
+    user: AppUser = Depends(current_user),
 ) -> ActionResponse:
     """The user checked: the uncertain run's application did go through (contract §6)."""
-    run = await _load(session, run_id)
+    run = await _load(session, user, run_id)
     _require(run, "confirm_submitted")
     result = await session.execute(
         update(ApplicationRun)
@@ -572,10 +587,11 @@ async def confirm_submitted(
 async def confirm_not_submitted(
     run_id: str,
     session: AsyncSession = Depends(get_session),
+    user: AppUser = Depends(current_user),
 ) -> ActionResponse:
     """The user checked: nothing was submitted. The run becomes FAILED (keeping its reason) and the
     job's submission claim is released: the only way to apply to it again (contract §6)."""
-    run = await _load(session, run_id)
+    run = await _load(session, user, run_id)
     _require(run, "confirm_not_submitted")
     attempted = _iso(run.submit_attempted_at)
     result = await session.execute(
@@ -589,7 +605,8 @@ async def confirm_not_submitted(
         await session.rollback()
         raise api_error(409, "action_not_allowed", "The run is no longer uncertain", run.id)
     await session.execute(delete(SubmissionClaim).where(
-        SubmissionClaim.posting_key == posting_key(run.job_posting_id), SubmissionClaim.run_id == run.id))
+        SubmissionClaim.user_id == run.user_id, SubmissionClaim.posting_key == posting_key(run.job_posting_id),
+        SubmissionClaim.run_id == run.id))
     await session.commit()
     return ActionResponse(success=True, message="Marked as not submitted; the job can be applied to again",
                           run_id=str(run.id))
@@ -599,8 +616,9 @@ async def confirm_not_submitted(
 async def delete_run(
     run_id: str,
     session: AsyncSession = Depends(get_session),
+    user: AppUser = Depends(current_user),
 ) -> ActionResponse:
-    run = await _load(session, run_id)
+    run = await _load(session, user, run_id)
     _require(run, "delete")
     await session.delete(run)  # steps, artifacts and status updates go with it; its claim stays
     await session.commit()
@@ -629,6 +647,7 @@ async def download_artifact(
     run_id: str,
     artifact_id: str,
     session: AsyncSession = Depends(get_session),
+    user: AppUser = Depends(current_user),
 ) -> FileResponse:
     uid = _run_id(run_id)
     try:
@@ -637,9 +656,10 @@ async def download_artifact(
         raise api_error(422, "invalid_artifact_id", "Invalid artifact_id format")
 
     result = await session.execute(
-        select(ApplicationArtifact).where(
+        select(ApplicationArtifact).join(ApplicationRun, ApplicationRun.id == ApplicationArtifact.run_id).where(
             ApplicationArtifact.id == aid,
             ApplicationArtifact.run_id == uid,
+            ApplicationRun.user_id == user.id,
         )
     )
     artifact = result.scalar_one_or_none()

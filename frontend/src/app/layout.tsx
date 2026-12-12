@@ -5,6 +5,7 @@ import { Providers } from "@/components/providers";
 import { NavLinks } from "@/components/nav-links";
 import { HeadedFallbackControl } from "@/components/headed-fallback-control";
 import { SubmissionModeControl } from "@/components/submission-mode-control";
+import { UserSwitcher } from "@/components/user-switcher";
 import "./globals.css";
 
 const dmSans = DM_Sans({
@@ -58,6 +59,7 @@ export default function RootLayout({
               </Link>
               <NavLinks />
               <div className="ml-auto flex flex-wrap items-center gap-x-4 gap-y-2">
+                <UserSwitcher />
                 <HeadedFallbackControl />
                 <SubmissionModeControl />
               </div>

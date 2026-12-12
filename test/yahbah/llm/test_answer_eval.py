@@ -39,6 +39,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+from harness.profile import personal_file
 from yahbah.agent.options import FALSY, TRUTHY, norm
 from yahbah.llm.answers import AnswerEngine, AnswerPlan, JobContext
 from yahbah.llm.client import LLMError
@@ -89,7 +90,7 @@ def build_catalogs(applicant_facts, items: list[dict]) -> dict[str, FactCatalog]
     for item in items:
         if (key := facts_key(item)) not in catalogs:
             applicant_facts.set_facts(EVAL["applicant"]["facts"] + (item.get("facts") or []))
-            catalogs[key] = load_facts(profile)
+            catalogs[key] = load_facts(profile, personal_file())
     applicant_facts.set_facts(EVAL["applicant"]["facts"])
     return catalogs
 

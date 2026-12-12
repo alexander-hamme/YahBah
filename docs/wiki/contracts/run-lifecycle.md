@@ -1,6 +1,6 @@
 # Contract: Run Lifecycle, Review Gate & Submission Safety
 
-**Status: IMPLEMENTED and authoritative** (agreed 2026-10-19; implemented by batch 1 of the [2026-10-18 roadmap](../../audits/2026-10-18/roadmap.md), amended through 2026-10-24; verified against the code on 2026-10-20). The 2026-10-24 amendments (§2 Answers row, §4 "Planned values only", §8 `FieldMapping` and `answer_plan`) describe the two-pass answer engine.
+**Status: IMPLEMENTED and authoritative** (agreed 2026-10-19; implemented by batch 1 of the [2026-10-18 roadmap](../../audits/2026-10-18/roadmap.md), amended through 2026-12-07; verified against the code on 2026-10-20 and, for the amendments, on their dates). The 2026-10-24 amendments (§2 Answers row, §4 "Planned values only", §8 `FieldMapping` and `answer_plan`) describe the two-pass answer engine. The **users amendment** (2026-12-03; §3, §5–§9, migration 0021) makes runs, dedup, claims and the one-active-run index per user: every run, scheduled job and applicant profile belongs to an `app_user`, and two users may apply to the same posting. The **2026-12-07 amendments** (§2 "Never evade", headed fallback, submit reasons) add the one captcha-checkbox click at submit and the headed submit rerun.
 - **Source of truth:** this page and `src/yahbah/run_state.py` agree. A difference between this page and the code is a defect to report to the main session, not a licence to pick one.
 - **Owner:** the main session. Changing any name, value or semantic here needs main-session approval first; agents report proposed changes, they don't make them unilaterally.
 - **History:** the decisions behind the amendments are in the [changelog](../changelog.md), "Batch 1, wave 2 + close-out (2026-10-20)".
@@ -43,7 +43,7 @@ Set on every terminal status except `COMPLETED`. `error_message` keeps the human
 | Discover/map | `form_not_found`, `form_unmapped`, `form_changed`, `job_closed`, `login_wall`, `captcha`, `blocked` |
 | Answers | `needs_answer` (`error_message` lists every blocking question as `label (status)`; the `answer_plan` artifact, §8, carries the reasons) |
 | Fill | `fill_failed`, `possibly_submitted` (agent tripwire: the page navigated or the form vanished while an agent acted; always ends `SUBMIT_UNCERTAIN`, §6) |
-| Submit | `submit_button_not_found`, `claim_denied`, `email_code_entry`, `email_code_timeout`, `submit_unverified` |
+| Submit | `submit_button_not_found`, `captcha` (a captcha checkbox gates the submit control and its one click did not pass; see "Never evade"), `claim_denied`, `email_code_entry`, `email_code_timeout`, `submit_unverified` |
 | Infra | `browser_error`, `llm_error`, `timeout`, `superseded`, `internal_error` |
 | User/policy | `cancelled`, `review_rejected`, `review_expired`, `duplicate` |
 
@@ -73,10 +73,12 @@ Rules 2–5 and 8 run before any model tier, with zero model calls. Rules 6–7 
 **No new value:** a 429 stays `blocked`, and its signal says so.
 
 **Never evade:** YahBah does not use stealth, fingerprint spoofing, captcha solving or proxy rotation. A protected page is reached only through a legitimate route, such as the board's own public form, or the run ends `blocked`.
+- **The one exception, a captcha checkbox at submit** (the user's decision, 2026-12-07): when a visible captcha checkbox widget (Turnstile, hCaptcha or reCAPTCHA v2 checkbox, the `CAPTCHA_VENDOR_WIDGETS` selectors, counted only once rendered with a non-zero box) is on the form and its response field (`CAPTCHA_RESPONSES`) is empty, submit clicks that checkbox **once**, by coordinates, as any other control, whether the submit control is disabled or already enabled, and waits up to `CAPTCHA_WAIT_SECONDS`. **Passed means the token**: the widget's response field has a value (a page without a response field falls back to the submit control being enabled). Nothing more: no puzzle or image challenge is ever attempted, no second click in the same submit (a failed click is itself `captcha`, so an activity retry cannot click again), no masking. No token afterwards → `captcha`, even if the page enabled its submit control (Greenhouse does, after "Verification failed"; a tokenless submit is never attempted); token present but submit still disabled → `submit_button_not_found` (something else holds the button). A widget that already has its token is left alone. Each click is one `stage=submit` trace row. Measured on Greenhouse: headless Chrome never passes Turnstile's checkbox, so a headless `captcha` at submit goes to the headed submit rerun below when `browser_headed_fallback` is on, and is final otherwise.
 - **Default launch flags:** browser-use's defaults, which include disabling Blink's `AutomationControlled`, are accepted as they are. This is the user's decision of 2026-10-21. YahBah adds no masking of its own.
 - **Headed fallback** (the user's decision, 2026-10-21; order: board route, then headed, then `blocked`). When discover's early verdict is `blocked` (rules 2–3) and no board route verifies, discover reopens the URL once in a **fresh, throwaway, headed Chromium**. It has no saved profile: a temporary user-data-dir, deleted when the session closes. It uses the same launch flags as the main session (browser-use's defaults, see above) and adds no masking of its own. If that page passes rules 1–3, the run continues **headed for the rest of its life**, with the normal workflow: navigation tiers, map, fill, review, and the approved re-fill and submit. If the headed page is also walled, the run ends `blocked` with `headed: blocked`.
-  - It never fires for `job_closed`, `captcha`, `login_wall` or `browser_error`. There is no captcha solving and no retry loop: one headed attempt per discover.
-  - If headed Chromium can't launch (no GUI session, a locked screen, the worker under launchd), the run ends `blocked` with `headed: unavailable`.
+  - It never fires for `job_closed`, `captcha`, `login_wall` or `browser_error` **at discover**. There is no captcha solving and no retry loop: one headed attempt per discover, and the headed submit rerun below is the only other headed attempt a run can make.
+  - **Headed submit rerun** (the user's decision, 2026-12-07; measured: headless Chrome fails Turnstile's checkbox on Greenhouse, a headed throwaway Chromium passes it with no click within ~2 s). When `submit_activity` fails `captcha` **before the claim** (the error's detail says `submit_attempted: false`; a captcha named after a click is never rerun) in a headless run whose `browser_headed_fallback` snapshot is on, the workflow closes the headless browser, writes `current_state = SUBMIT_HEADED`, and runs the submit stage **once more** with `headed=True`: a fresh headed session re-discovers to the form (never falling back itself), re-fills the approved answers and submits; its `submit_evidence`, screenshots (`submit_failed_headed`) and claim are the normal ones. Any failure of that attempt ends the run as usual. Never for a run already headed. Guarded by the Temporal patch `submit-captcha-headed-rerun`, so earlier histories replay unchanged.
+  - If headed Chromium can't launch (no GUI session, a locked screen, the worker under launchd): at discover the run ends `blocked` with `headed: unavailable`; in the headed submit rerun the launch error is not caught (`_session_with_form` → `registry.open`), so it surfaces as the activity's `browser_error`, retried under the normal policy and then final, with `current_state = SUBMIT_HEADED` showing where it died.
   - It is gated by the runtime setting `browser_headed_fallback` (default `true`), which is snapshotted at run creation like `submission_mode`.
   - **Interface** (`src/yahbah/schemas.py`):
     - `DiscoverOutput.headed: bool = False`. The workflow keeps it in its state and passes `headed` on every later activity input that opens a browser (`MapFormInput`, `FillInput` and `SubmitInput`; `map_new_fields` is model-only and opens no browser). The snapshotted setting reaches discover as `DiscoverInput.headed_fallback: bool = False`. Re-opens in later stages use the run's mode and never fall back themselves, so only discover changes it.
@@ -88,10 +90,10 @@ Rules 2–5 and 8 run before any model tier, with zero model calls. Rules 6–7 
 
 ## 3. `submission_mode` and `origin`
 
-- **Runtime setting `submission_mode`** (`config/settings.yaml`, via `get_runtime_settings`) replaces `testing_mode`, which is removed everywhere.
+- **Runtime setting `submission_mode`** (per user: `config/users/<slug>/settings.yaml`, via `get_runtime_settings(user)`; a copy in the global `config/settings.yaml` is ignored) replaces `testing_mode`, which is removed everywhere. A new user starts with no settings file, so it gets the fail-closed defaults.
   - Values in batch 1: `testing | review`. `auto_reviewed` is added in batch 2 together with the reviewer pass.
   - A missing or invalid value means **`review`** (fail closed). `PUT /settings/submission_mode` validates the value.
-- **Snapshot:** each run records `application_run.submission_mode` at creation, and `ApplicationWorkflowInput.submission_mode` carries the same value. Changing the global setting affects only new runs.
+- **Snapshot:** each run records `application_run.submission_mode` at creation (from its user's settings), and `ApplicationWorkflowInput.submission_mode` carries the same value. Changing the setting affects only that user's new runs.
   - `testing`: the run ends `COMPLETED` after FILL.
   - `review`: §4.
 - **`is_test_run` is dropped** (migration 0018 backfills `submission_mode='testing'` where it was true). Runs created before the contract have `submission_mode = NULL`, meaning legacy.
@@ -112,7 +114,7 @@ Rules 2–5 and 8 run before any model tier, with zero model calls. Rules 6–7 
 - `approve_submission(review_round: int)`
 - `reject_submission(review_round: int, reason: str | None)`
 
-The workflow ignores, and logs, any signal whose round is not the current round. An approval therefore covers exactly the `answers` and `new_fields` the user saw in that round: all or nothing, with no per-answer edits in batch 1. To change an answer, the user rejects, corrects the stored fact (`config/personal.yaml` `facts:`) or profile, and retries. Per-answer editing comes in batch 2.
+The workflow ignores, and logs, any signal whose round is not the current round. An approval therefore covers exactly the `answers` and `new_fields` the user saw in that round: all or nothing, with no per-answer edits in batch 1. To change an answer, the user rejects, corrects the stored fact (the user's `config/users/<slug>/personal.yaml` `facts:`) or profile, and retries. Per-answer editing comes in batch 2.
 
 **API** (the routes send signals; the workflow writes the resulting state):
 
@@ -159,12 +161,13 @@ class Blocker:
     status: str | None
     reason: Literal["in_flight", "completed", "submit_uncertain", "attempted", "email_confirmed", "claim"]
 
-async def possibly_applied(session, job_posting_id: UUID, *, exclude_run_id: UUID | None = None) -> Blocker | None
-async def possibly_applied_url(session, url: str, *, exclude_run_id: UUID | None = None) -> Blocker | None  # every posting whose url or canonical_url is `url` or its canonical form
+async def possibly_applied(session, user_id: UUID, job_posting_id: UUID, *, exclude_run_id: UUID | None = None) -> Blocker | None
+async def possibly_applied_url(session, user_id: UUID, url: str, *, exclude_run_id: UUID | None = None) -> Blocker | None  # every posting whose url or canonical_url is `url` or its canonical form
 ```
 
-Returns what blocks a new application, or `None`. Both functions live in `run_state.py`. A run blocks when **all** of these hold:
+Returns what blocks a new application **for that user**, or `None`. Both functions live in `run_state.py`. A run blocks when **all** of these hold:
 - it is a different run (not `exclude_run_id`);
+- it belongs to the same user (`application_run.user_id`);
 - it is for the same posting;
 - its `submission_mode` is not `testing`;
 - **and** at least one of:
@@ -172,7 +175,7 @@ Returns what blocks a new application, or `None`. Both functions live in `run_st
   - its status is `COMPLETED` or `SUBMIT_UNCERTAIN`;
   - `submit_attempted_at` or `email_confirmed_at` is set, whatever the status.
 
-A `submission_claim` row for the posting (§6) also blocks, unless it is `exclude_run_id`'s own. When several runs block, the reported `reason` is the first of `in_flight`, `completed`, `submit_uncertain`, `attempted`, `email_confirmed` (then `claim`).
+A `submission_claim` row for `(user_id, posting)` (§6) also blocks, unless it is `exclude_run_id`'s own. Another user's runs and claims never block. When several runs block, the reported `reason` is the first of `in_flight`, `completed`, `submit_uncertain`, `attempted`, `email_confirmed` (then `claim`).
 
 `FAILED`, `CANCELLED`, `EXPIRED` and `DUPLICATE` runs without a claim do **not** block.
 
@@ -191,14 +194,14 @@ async def claim_submission(run_id: str, workflow_id: str, job_posting_id: UUID) 
 ```
 
 Called once, immediately before the first submit click, **after the submit button has been located**. It is one transaction:
-1. `UPDATE application_run SET submit_attempted_at = now() WHERE id = :run AND temporal_workflow_id = :wf AND submit_attempted_at IS NULL AND status = 'RUNNING' AND <the caller holds the attempt lease, §7>`
-2. `INSERT INTO submission_claim (posting_key, run_id, claimed_at) VALUES (:posting, :run, now()) ON CONFLICT DO NOTHING`
+1. `UPDATE application_run SET submit_attempted_at = now() WHERE id = :run AND temporal_workflow_id = :wf AND submit_attempted_at IS NULL AND status = 'RUNNING' AND <the caller holds the attempt lease, §7> RETURNING user_id`
+2. `INSERT INTO submission_claim (user_id, posting_key, run_id, claimed_at) VALUES (:user, :posting, :run, now()) ON CONFLICT DO NOTHING`
 
 It returns `True` only if both affected one row; otherwise it rolls back and returns `False`.
 
 **In-browser interface:** `submit_and_verify(..., claim: Callable[[], Awaitable[bool]], ...)` replaces `mark_attempted`. If `claim()` returns `False`, no click happens and it raises `StageFailed("claim_denied")`.
 
-**`posting_key`:** in batch 1 it is `str(job_posting_id)`. B2's identity key `(ats, tenant, job_id)` replaces it later.
+**`posting_key`:** in batch 1 it is `str(job_posting_id)`. B2's identity key `(ats, tenant, job_id)` replaces it later. The claim's primary key is `(user_id, posting_key)`; `record_possible_submission()` reads the user from the run row.
 
 **Claims outlive runs:** `run_id` references `application_run` with `ON DELETE SET NULL`, so deleting a run never removes duplicate protection.
 
@@ -219,7 +222,7 @@ The run then ends `SUBMIT_UNCERTAIN` / `possibly_submitted`, never `FAILED`.
 
 **Resolving `SUBMIT_UNCERTAIN`:**
 - `POST /runs/{id}/confirm-submitted` → `COMPLETED`.
-- `POST /runs/{id}/confirm-not-submitted` → `FAILED`, keeping its `failure_reason`. It also deletes the claim and clears `submit_attempted_at`, keeping the original attempt time in `error_message`, so the run neither blocks the posting nor breaks the §1 rule that FAILED means never attempted. This is the only path that re-enables applying to that posting.
+- `POST /runs/{id}/confirm-not-submitted` → `FAILED`, keeping its `failure_reason`. It also deletes the claim `(run.user_id, posting_key)` and clears `submit_attempted_at`, keeping the original attempt time in `error_message`, so the run neither blocks the posting nor breaks the §1 rule that FAILED means never attempted. This is the only path that re-enables applying to that posting.
 - An alias-matched confirmation email moves `SUBMIT_UNCERTAIN` → `COMPLETED`. **Not implemented in batch 1** (batch 2, B7): the status poller sets `email_confirmed_at` (which keeps blocking the posting) but does not change the status.
 
 ## 7. Run ownership, retry and cancel
@@ -238,13 +241,15 @@ The run then ends `SUBMIT_UNCERTAIN` / `possibly_submitted`, never `FAILED`.
 - **Timeouts are module-level constants** in `workflows/application.py`, so tests can patch them.
 - **Retry** (`POST /runs/{id}/retry`):
   - Allowed only from `FAILED`, `CANCELLED`, `EXPIRED` or `DUPLICATE` with `submit_attempted_at IS NULL`, or from a `COMPLETED` testing-mode run. Anything else gets 409.
-  - It terminates the original workflow if it is still running, then creates a **new run** with the same posting and `origin`, `retry_of_run_id = original`, the current `submission_mode`, and a fresh alias.
+  - It terminates the original workflow if it is still running, then creates a **new run** with the same posting, user and `origin`, `retry_of_run_id = original`, the user's current `submission_mode`, and a fresh alias.
   - The original row, its alias and its evidence are untouched. The response returns the new run id.
 - **Cancel** (`POST /runs/{id}/cancel`): requests workflow cancellation. The workflow's cancellation path closes the browser and writes `CANCELLED`, or `SUBMIT_UNCERTAIN` if a claim exists.
 - **Reconciliation:** if the workflow no longer exists, the API reconciles the row itself: `CANCELLED` if unclaimed, `SUBMIT_UNCERTAIN` if claimed.
-- **One active run per posting:** a partial unique index on `application_run(job_posting_id) WHERE status IN ('PENDING','RUNNING','AWAITING_REVIEW')`.
+- **One active run per user and posting:** a partial unique index `uq_application_run_active_posting` on `application_run(user_id, job_posting_id) WHERE status IN ('PENDING','RUNNING','AWAITING_REVIEW')`.
+- **User identity:** `ApplicationWorkflowInput` carries no user; activities resolve it from `application_run.user_id` (`db.profile.load_applicant(run_id)`, which fails the activity if the user has no applicant profile).
 - **Run creation** (`src/yahbah/jobs.py`, the only path that creates a run):
-  - it is refused while `possibly_applied()` blocks the posting, in every mode; testing runs are ignored only as blockers;
+  - it is refused while `possibly_applied()` blocks the posting for the run's user, in every mode; testing runs are ignored only as blockers;
+  - it is refused with `ProfileMissing` (409 `profile_missing`) when the user has no `applicant_profile` row;
   - if the workflow fails to start, the row is deleted rather than left `PENDING`. The row is committed before the workflow starts, so a process crash in between leaves a `PENDING` row with no workflow: it holds the posting's active-run slot until the user cancels it, which reconciles it (below).
 - **Delete** is allowed only when `allowed_actions()` lists it, so in-flight and `SUBMIT_UNCERTAIN` runs can't be deleted. Bulk delete skips those runs and reports them as `skipped`.
 - **Temporal end states:**
@@ -292,12 +297,12 @@ class FieldMapping:
              "source", "value", "basis", "generated", "intent", "jurisdiction", "fact_ids", "reason",
              "checks": ["problem strings, in order"], "verified": true|false|null, "recovered": false,
              "repaired": false}],
- "unresolved": [{"key", "label", "type", "required", "status", "reason", "requested_info", "fact_template"}],
+ "unresolved": [{"key", "label", "type", "required", "status", "reason", "requested_info", "fact_template", "options"}],
  "placeholders": ["fact ids"],
  "calls": [{"step", "role", "fields": <count>, "secs", "prompt_tokens", "output_tokens"}]}
 ```
 
-The artifact holds fact ids, never fact values. `value` is the field's own answer, which is already in `submitted_values`. Model-written text (`intent`, `reason`, `requested_info`, verifier problems) is scrubbed of text fact values of 4+ characters before it reaches the artifact. `repaired` marks an accepted composed answer whose unsupported-number sentences code dropped. Unresolved `status` is `missing_fact | needs_clarification | unsupported | invalid_value`; required unresolved rows are what `needs_answer` blocks on, and the run page lists them with a paste-ready `fact_template`.
+The artifact holds fact ids, never fact values. `value` is the field's own answer, which is already in `submitted_values`. Model-written text (`intent`, `reason`, `requested_info`, verifier problems) is scrubbed of text fact values of 4+ characters before it reaches the artifact. `repaired` marks an accepted composed answer whose unsupported-number sentences code dropped. Unresolved `status` is `missing_fact | needs_clarification | unsupported | invalid_value`; required unresolved rows are what `needs_answer` blocks on, and the run page lists them and lets the user answer each one (`POST /facts`, which saves an `applicant_verified` fact to the active user's `config/users/<slug>/personal.yaml`). `fact_template` seeds the answer form; `options` (added 2026-11-23; absent from earlier artifacts, read as `[]`) is the form field's own option list, page text with no fact values.
 
 **`GET /runs/{id}/review`:**
 
@@ -342,14 +347,18 @@ The frontend renders `outcome`; it never derives it from `status`.
 - `stale_review_round`;
 - `action_not_allowed`;
 - `invalid_url`;
-- `run_in_flight`: the posting already has an active run. This comes from the §7 partial unique index, e.g. when a testing run is in flight, which `possibly_applied()` ignores.
-- request and lookup errors: `invalid_run_id`, `invalid_artifact_id`, `run_not_found`, `artifact_not_found`, `missing_selection`, `invalid_request` (FastAPI validation), `temporal_unavailable` (503);
+- `run_in_flight`: the posting already has an active run for this user. This comes from the §7 partial unique index, e.g. when a testing run is in flight, which `possibly_applied()` ignores.
+- `profile_missing` (409): `POST /jobs`, retry or promotion for a user without an applicant profile;
+- request and lookup errors: `invalid_run_id`, `invalid_artifact_id`, `run_not_found`, `artifact_not_found`, `missing_selection`, `invalid_request` (FastAPI validation), `temporal_unavailable` (503). A run or scheduled job of another user is `run_not_found` / `scheduled_not_found` (404), never 403;
+- users errors (`/users`): `user_not_found` (404), `user_exists`, `user_active`, `user_has_data`, `no_active_user` (409), `invalid_user` (422);
 - `already_scheduled`: `POST /scheduled` for a job already in the queue;
 - `scheduled_not_found` (404): an unknown scheduled-job id. A malformed id is `invalid_request`.
 - settings errors: `unknown_setting` (404) and `invalid_setting` (422);
 - `invalid_outcome` (422): an unknown `outcome` filter value.
 
-**Settings:** `GET /settings` returns the **effective** values of every runtime setting in `config.RUNTIME_SETTINGS`, with `submission_mode` (`review` when missing or invalid) and `review_window_hours` (48 when missing or invalid) as runs will use them. `PUT /settings/{key}` validates through `validate_runtime_setting()` in `config.py` and rejects unknown keys.
+**Settings:** `GET /settings` returns the **effective** values for the active user: every global key in `config.RUNTIME_SETTINGS`, the user's keys (`config.USER_SETTINGS`: `submission_mode`, `review_window_hours`, `browser_headed_fallback`, `job_alert_min_match_score`, `job_alert_promotion_delay_hours`) and `active_user`, with `submission_mode` (`review` when missing or invalid) and `review_window_hours` (48 when missing or invalid) as runs will use them. `PUT /settings/{key}` validates through `validate_runtime_setting()` in `config.py`, rejects unknown keys, and writes user keys to `config/users/<slug>/settings.yaml`, others to `config/settings.yaml`.
+
+**Scoping:** every run, application, scheduled, facts and profile route acts on the active user only (`active_user` in the global settings file, switched by `PUT /users/active`).
 
 **Artifacts:** the download route serves HTML artifacts as `text/plain` with `Content-Security-Policy: sandbox`, never as `text/html`.
 
@@ -381,6 +390,8 @@ The frontend renders `outcome`; it never derives it from `status`.
 **Migration `0019_answer_cache_provenance`** (task 5, `down_revision = "0018"`) deletes every `answer_cache` row (none has provenance), makes the primary key `(namespace, question_key)` and adds `namespace`, `basis`, `basis_hash`, `model`, `prompt_hash` and `run_id` (`ON DELETE SET NULL`); see [llm](../modules/llm.md). Integration order is task 3, then task 5.
 
 **Migration `0020_drop_answer_cache`** (2026-10-24, `down_revision = "0019"`) drops `answer_cache`: the two-pass answer engine answers every plan from the current facts and caches nothing. The downgrade recreates the empty 0019 table (the cached rows are not restored).
+
+**Migration `0021_users`** (`down_revision = "0020"`) creates `app_user` with one bootstrap row (`slug = 'default'`, named after the earliest applicant profile), adds `user_id` (NOT NULL, FK `app_user`) to `application_run`, `scheduled_job`, `applicant_profile` (unique; extra profiles beyond the earliest are deleted) and `submission_claim`, backfills them to the bootstrap user, makes the claim's primary key `(user_id, posting_key)` and rebuilds `uq_application_run_active_posting` on `(user_id, job_posting_id)`. The downgrade restores the single-user keys; rows of other users merge into one applicant.
 
 ## 10. Shared code location
 

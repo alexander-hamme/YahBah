@@ -6,6 +6,13 @@ URLs, fetches each page for a description, scores relevance via LLM,
 and inserts qualifying jobs into the scheduled_job table.  After each
 poll cycle, promotes scheduled jobs whose delay has elapsed.
 
+Routing: an alert belongs to the user whose connected job emails
+(``app_user.alert_emails``) include one of its recipient addresses (``To``
+or ``Delivered-To``; lowercase, ``+tag`` ignored); the first such user by
+creation wins. An alert no user has connected is left alone (not fetched,
+queued or labelled). Scoring, the threshold and the promotion delay are that
+user's (their ``personal.yaml`` and ``settings.yaml``); dedup is per user.
+
 Admission: only a job that was actually scored, at or above
 ``job_alert_min_match_score``, becomes SCHEDULED; a job that could not be
 scored is SKIPPED ("not scored: ..."). Alerts older than
@@ -21,16 +28,20 @@ import asyncio
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.utils import getaddresses
+from pathlib import Path
 
 from loguru import logger
 from sqlalchemy import select, update
 
-from yahbah.config import settings, get_runtime_settings
+from yahbah.config import get_runtime_settings, personal_path, settings
 from yahbah.db.models import (
+    AppUser,
     GmailCheckpoint,
     ScheduledJob,
 )
 from yahbah.db.session import AsyncSessionLocal
+from yahbah.db.users import list_users, route_alert_recipient
 from yahbah.gmail.alert_parser import (
     ExtractedJob,
     build_profile_summary,
@@ -45,6 +56,16 @@ from yahbah.run_state import possibly_applied_url
 
 _INBOX_LABEL_ID = "INBOX"
 _CHECKPOINT_KEY = "alert_poller"
+_RECIPIENT_HEADERS = ("to", "delivered-to")
+
+
+@dataclass(frozen=True)
+class UserContext:
+    """What scoring and admission need for one user, built once per poll cycle."""
+    personal_path: Path
+    profile_text: str
+    min_score: int
+    delay_hours: int
 
 
 # ---------------------------------------------------------------------------
@@ -115,11 +136,6 @@ async def poll_for_alert_emails(rt: dict) -> tuple[int, int]:
     alert_label = rt.get("job_alert_label", settings.job_alert_label)
     auto_archive = rt.get("job_alert_auto_archive", True)
     sender_patterns: list[str] = rt.get("job_alert_sender_patterns", [])
-    min_score = rt.get("job_alert_min_match_score", settings.job_alert_min_match_score)
-    delay_hours = rt.get(
-        "job_alert_promotion_delay_hours",
-        settings.job_alert_promotion_delay_hours,
-    )
     max_age_days = int(rt.get("job_alert_max_age_days", settings.job_alert_max_age_days))
 
     if not sender_patterns:
@@ -182,8 +198,9 @@ async def poll_for_alert_emails(rt: dict) -> tuple[int, int]:
         await _update_checkpoint(new_history_id)
         return 0, 0
 
-    # Build profile text once for all scoring in this cycle
-    profile_text = build_profile_summary()
+    async with AsyncSessionLocal() as session:
+        users = await list_users(session)
+    user_context: dict[uuid.UUID, UserContext] = {}  # filled lazily, per routed user
 
     queued = 0
     skipped = 0
@@ -198,12 +215,11 @@ async def poll_for_alert_emails(rt: dict) -> tuple[int, int]:
                 gmail,
                 msg_id,
                 sender_patterns=sender_patterns,
-                profile_text=profile_text,
                 alert_label_id=alert_label_id,
                 auto_archive=auto_archive,
-                min_score=min_score,
-                delay_hours=delay_hours,
                 max_age_days=max_age_days,
+                users=users,
+                user_context=user_context,
             )
             queued += count
             if count == 0:
@@ -222,17 +238,42 @@ async def poll_for_alert_emails(rt: dict) -> tuple[int, int]:
 # Message processing
 # ---------------------------------------------------------------------------
 
+def _recipient_addresses(raw_headers: list[dict]) -> list[str]:
+    """Recipient addresses in routing order: every ``To``, then every ``Delivered-To``."""
+    addresses: list[str] = []
+    for name in _RECIPIENT_HEADERS:
+        values = [h["value"] for h in raw_headers if h.get("name", "").lower() == name]
+        addresses += [addr for _, addr in getaddresses(values) if "@" in addr]
+    return addresses
+
+
+async def _user_context(user: AppUser, cache: dict[uuid.UUID, UserContext]) -> UserContext:
+    """*user*'s scoring profile and admission settings, read once per cycle into *cache*."""
+    if (ctx := cache.get(user.id)) is None:
+        path = personal_path(user.slug)
+        rt = await get_runtime_settings(user.slug)
+        ctx = cache[user.id] = UserContext(
+            personal_path=path,
+            profile_text=build_profile_summary(path),
+            min_score=rt.get("job_alert_min_match_score", settings.job_alert_min_match_score),
+            delay_hours=rt.get(
+                "job_alert_promotion_delay_hours",
+                settings.job_alert_promotion_delay_hours,
+            ),
+        )
+    return ctx
+
+
 async def _process_message(
     gmail: GmailClient,
     message_id: str,
     *,
     sender_patterns: list[str],
-    profile_text: str,
     alert_label_id: str,
     auto_archive: bool,
-    min_score: int,
-    delay_hours: int,
     max_age_days: int,
+    users: list[AppUser],
+    user_context: dict[uuid.UUID, UserContext],
 ) -> int:
     """Process a single Gmail message. Returns number of jobs queued."""
     try:
@@ -242,10 +283,8 @@ async def _process_message(
             # Message was deleted/trashed since the history event — skip silently
             return 0
         raise
-    headers = {
-        h["name"].lower(): h["value"]
-        for h in msg.get("payload", {}).get("headers", [])
-    }
+    raw_headers = msg.get("payload", {}).get("headers", [])
+    headers = {h["name"].lower(): h["value"] for h in raw_headers}
 
     sender = headers.get("from", "")
     subject = headers.get("subject", "")
@@ -253,6 +292,15 @@ async def _process_message(
     # Check sender against configured patterns
     source = sender_is_alert(sender, sender_patterns)
     if source is None:
+        return 0
+
+    # An alert nobody connected is left alone: no fetches, no rows, no label changes
+    recipients = _recipient_addresses(raw_headers)
+    user = await route_alert_recipient(users, recipients)
+    if user is None:
+        logger.info(
+            f"[alert-poller] no user has {', '.join(recipients) or 'its recipient'} connected: skipped"
+        )
         return 0
 
     # A stale alert (e.g. from a backfill) is left alone: no fetches, no rows, no label changes
@@ -281,14 +329,16 @@ async def _process_message(
         f"{sender} — {subject!r}"
     )
 
-    promote_after = now + timedelta(hours=delay_hours)
+    ctx = await _user_context(user, user_context)
+    promote_after = now + timedelta(hours=ctx.delay_hours)
     queued = 0
 
     for job in extracted:
-        # Dedup: already in scheduled queue (active)?
+        # Dedup: already in this user's scheduled queue (active)?
         async with AsyncSessionLocal() as session:
             existing = await session.execute(
                 select(ScheduledJob.id).where(
+                    ScheduledJob.user_id == user.id,
                     ScheduledJob.job_url == job.url,
                     ScheduledJob.status.notin_(["SKIPPED", "EXPIRED"]),
                 )
@@ -297,18 +347,19 @@ async def _process_message(
                 logger.debug(f"[alert-poller] Already scheduled: {job.url}")
                 continue
 
-        # Dedup: already (or possibly) applied to? (contract §5)
+        # Dedup: already (or possibly) applied to by this user? (contract §5)
         async with AsyncSessionLocal() as session:
-            if blocker := await possibly_applied_url(session, job.url):
+            if blocker := await possibly_applied_url(session, user.id, job.url):
                 logger.debug(f"[alert-poller] Already applied: {job.url} (run {blocker.run_id}: {blocker.reason})")
                 continue
 
-        admission = await _evaluate_job(job, profile_text=profile_text, min_score=min_score)
+        admission = await _evaluate_job(job, ctx)
 
         # Insert scheduled job
         async with AsyncSessionLocal() as session:
             sj = ScheduledJob(
                 id=uuid.uuid4(),
+                user_id=user.id,
                 job_url=job.url,
                 source=job.source,
                 title=None,  # populated later by metadata extraction
@@ -328,7 +379,7 @@ async def _process_message(
         if admission.status == "SCHEDULED":
             queued += 1
             logger.info(
-                f"[alert-poller] Queued: {job.url} "
+                f"[alert-poller] Queued for {user.slug}: {job.url} "
                 f"(score={admission.match_score}, promotes {promote_after.isoformat()})"
             )
         elif admission.match_score is None:
@@ -336,7 +387,7 @@ async def _process_message(
         else:
             logger.debug(
                 f"[alert-poller] Auto-skipped {job.url} "
-                f"(score {admission.match_score} < {min_score})"
+                f"(score {admission.match_score} < {ctx.min_score})"
             )
 
     # Label the alert email
@@ -361,26 +412,26 @@ class Admission:
     description: str | None
 
 
-async def _evaluate_job(job: ExtractedJob, *, profile_text: str, min_score: int) -> Admission:
-    """Fetch and score one extracted job, and decide whether it may be promoted.
+async def _evaluate_job(job: ExtractedJob, ctx: UserContext) -> Admission:
+    """Fetch and score one extracted job for *ctx*'s user, and decide whether it may be promoted.
 
-    Only a job that was actually scored, at or above *min_score* (0 = any score), is SCHEDULED.
-    A job that could not be scored (nothing to score, the scorer raised or returned no score) is
-    SKIPPED with match_rationale "not scored: <reason>"; it is re-evaluated if it shows up in a
-    later alert.
+    Only a job that was actually scored, at or above ``ctx.min_score`` (0 = any score), is
+    SCHEDULED. A job that could not be scored (nothing to score, the scorer raised or returned no
+    score) is SKIPPED with match_rationale "not scored: <reason>"; it is re-evaluated if it shows up
+    in a later alert.
     """
     description = await fetch_job_description(job.url)
     score_text = description or job.snippet
     if not score_text:
         return Admission("SKIPPED", None, "not scored: no description or snippet", description)
     try:
-        score, rationale = await score_job(profile_text, score_text)
+        score, rationale = await score_job(ctx.profile_text, score_text, personal_path=ctx.personal_path)
     except Exception as exc:
         logger.warning(f"[alert-poller] Failed to score {job.url}: {type(exc).__name__}")
         return Admission("SKIPPED", None, f"not scored: {type(exc).__name__}", description)
     if score is None:
         return Admission("SKIPPED", None, "not scored: no score returned", description)
-    if min_score > 0 and score < min_score:
+    if ctx.min_score > 0 and score < ctx.min_score:
         return Admission("SKIPPED", score, rationale, description)
     return Admission("SCHEDULED", score, rationale, description)
 
@@ -452,13 +503,13 @@ async def _promote_ready_jobs(temporal_client, rt: dict) -> int:
     if not ready:
         return 0
 
-    from yahbah.jobs import AlreadyApplied, RunInFlight, submit_job_for_application
+    from yahbah.jobs import AlreadyApplied, ProfileMissing, RunInFlight, submit_job_for_application
 
     promoted = 0
     for job in ready:
         try:
             run_id = await submit_job_for_application(
-                job.job_url, temporal_client, origin="discovered"
+                job.job_url, temporal_client, user_id=job.user_id, origin="discovered"
             )
             async with AsyncSessionLocal() as session:
                 sj = await session.get(ScheduledJob, job.id)
@@ -468,6 +519,11 @@ async def _promote_ready_jobs(temporal_client, rt: dict) -> int:
             promoted += 1
             logger.info(
                 f"[alert-poller] Promoted {job.job_url} → run {run_id}"
+            )
+        except ProfileMissing as exc:
+            # Stays SCHEDULED: promotable once the user fills in the Profile page (or it expires).
+            logger.warning(
+                f"[alert-poller] Not promoting {job.job_url}: user {exc.user.slug!r} has no profile"
             )
         except AlreadyApplied as exc:
             # Applied (or possibly) since it was scheduled: never promote it automatically.

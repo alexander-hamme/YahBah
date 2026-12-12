@@ -157,6 +157,7 @@ async def fix_agent_leaves_the_form(browser, fixture_server, agent_llm, db, acti
     from types import SimpleNamespace
 
     from harness.activities import running_run
+    from harness.profile import personal_file
     from yahbah.agent import session as session_module
     from yahbah.schemas import FillInput
     from yahbah.workflows.activities import browser as browser_activities
@@ -170,10 +171,12 @@ async def fix_agent_leaves_the_form(browser, fixture_server, agent_llm, db, acti
     registry._sessions[str(run_id)] = (browser, None)  # the run's live browser (no owner yet)
     monkeypatch.setattr(session_module.SessionRegistry, "_instance", registry)
 
-    async def profile():
-        return SimpleNamespace(resume_path="/nonexistent/resume.pdf", email="jane.doe@example.test")
+    async def applicant(run_id):
+        return SimpleNamespace(profile=SimpleNamespace(resume_path="/nonexistent/resume.pdf",
+                                                       email="jane.doe@example.test"),
+                               personal_path=personal_file(), user=SimpleNamespace(slug="default"))
 
-    monkeypatch.setattr(browser_activities, "_load_profile", profile)
+    monkeypatch.setattr(browser_activities, "load_applicant", applicant)
     env = activity_env(workflow_id=f"application-{run_id}")
 
     def cancel_now(step):
