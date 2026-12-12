@@ -11,7 +11,9 @@ Stages (current_state):
     (MAP_ANSWERS) and sent back to REVIEW as a new round instead.
 
 A run that DISCOVER moved to the headed fallback browser (DiscoverOutput.headed, contract §2) passes
-headed=True to every later browser stage, the approved re-fill and SUBMIT included.
+headed=True to every later browser stage, the approved re-fill and SUBMIT included. A headless SUBMIT
+that fails `captcha` before claiming (nothing clicked) runs once more headed (SUBMIT_HEADED) when the
+run's browser_headed_fallback snapshot is on: a fresh headed browser, re-discover, the approved re-fill, submit.
 
 QUEUED waits for a run slot (settings.max_concurrent_runs); only RUNNING holds one. Every status
 write is an activity fenced on this workflow's id (activities/db_ops.py). Cancellation closes the
@@ -76,6 +78,8 @@ DB_RETRY = RetryPolicy(maximum_attempts=5)  # a lost terminal write would leave 
 
 _REASONS = frozenset(get_args(FailureReason))
 _BROWSER_ACTIVITIES = {"discover_activity", "map_form_activity", "fill_activity", "submit_activity"}
+# workflow.patched id of the headed SUBMIT rerun: a history recorded before it replays without it.
+HEADED_SUBMIT_PATCH = "submit-captcha-headed-rerun"
 
 
 @dataclass
@@ -101,6 +105,16 @@ def failure_reason(exc: ActivityError) -> str:
         if cause.type == "LLMError":
             return "llm_error"
     return "browser_error" if exc.activity_type in _BROWSER_ACTIVITIES else "internal_error"
+
+
+def captcha_before_claim(exc: ActivityError) -> bool:
+    """A submit that failed `captcha` and says it never claimed: nothing was clicked, so it may run again.
+    Fail closed: an error without submit_activity's {"submit_attempted": False} detail is never rerun."""
+    cause = exc.cause
+    if failure_reason(exc) != "captcha" or not isinstance(cause, ApplicationError) or not cause.details:
+        return False
+    detail = cause.details[0]
+    return isinstance(detail, dict) and detail.get("submit_attempted") is False
 
 
 @workflow.defn
@@ -291,21 +305,37 @@ class ApplicationWorkflow:
             ))
             approved = list({m["key"]: m for m in approved + mapped.field_mappings}.values())
 
+        def submit_input(headed: bool) -> SubmitInput:
+            return SubmitInput(
+                run_id=run_id,
+                job_url=job_url,
+                form_schema_dict=filled.form_schema_dict,
+                field_mappings=filled.field_mappings,
+                written=filled.written,
+                job_description=discovered.job_description,
+                cover_letter_path=cover_path,
+                cover_letter_text=cover_text,
+                account_email=discovered.account_email,
+                mapped_form_dict=form.form_schema_dict,
+                baseline=filled.baseline,  # what the approved re-fill left in fields nobody approved
+                headed=headed,
+            )
+
         await self._state("SUBMIT")
-        await self._long(submit_activity, SubmitInput(
-            run_id=run_id,
-            job_url=job_url,
-            form_schema_dict=filled.form_schema_dict,
-            field_mappings=filled.field_mappings,
-            written=filled.written,
-            job_description=discovered.job_description,
-            cover_letter_path=cover_path,
-            cover_letter_text=cover_text,
-            account_email=discovered.account_email,
-            mapped_form_dict=form.form_schema_dict,
-            baseline=filled.baseline,  # what the approved re-fill left in fields nobody approved
-            headed=headed,
-        ))
+        try:
+            await self._long(submit_activity, submit_input(headed))
+        except ActivityError as exc:
+            # A captcha checkbox that doesn't pass headless (Turnstile on Greenhouse) often passes in a headed
+            # browser on its own. One headed rerun, only if nothing was claimed or clicked (contract §2, §6);
+            # decided from the activity's result and the workflow input alone, so replay takes the same branch.
+            if (headed or not input.browser_headed_fallback or not captcha_before_claim(exc)
+                    or not workflow.patched(HEADED_SUBMIT_PATCH)):
+                raise
+            workflow.logger.info(f"run {run_id}: submit failed captcha headless; rerunning it headed")
+            headed = True
+            await self._close_browser()  # the headless browser is spent: the rerun opens a fresh headed one
+            await self._state("SUBMIT_HEADED")
+            await self._long(submit_activity, submit_input(headed))  # its failure is the run's, as usual
         await self._complete()
         return "COMPLETED"
 

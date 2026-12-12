@@ -6,7 +6,10 @@ Code evidence decides; the model advises. submit_and_verify():
   gate      in code, nothing recorded yet: no unanswered required field, no empty required field,
             no validation error (StageFailed needs_answer / fill_failed)
   locate    the submit control (controls.FIND_SUBMIT_JS, or the board's hook). None -> StageFailed
-            submit_button_not_found; a step button ("Next", "Continue") is never the final submit
+            submit_button_not_found; a step button ("Next", "Continue") is never the final submit. A
+            visible one-click captcha checkbox (Turnstile, hCaptcha, reCAPTCHA v2) without its token, next to the
+            control (disabled or not): the checkbox is clicked once per submit, never solved or re-clicked; no
+            token afterwards -> StageFailed captcha, whatever the page did with its control
   claim     claim() -> bool, once, right before the first click. False -> StageFailed claim_denied, no click
   click     the located control
   verify    rounds, at most settings.submit_max_attempts. Each round waits (condition-based, ROUND_SECONDS)
@@ -38,13 +41,13 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from browser_use.browser import BrowserSession
-from browser_use.browser.events import ClickElementEvent
+from browser_use.browser.events import ClickCoordinateEvent, ClickElementEvent
 from loguru import logger
 from pydantic import BaseModel
 
 from yahbah.agent.boards import BoardProfile, with_notes
 from yahbah.agent.controls import CLASSIFY_THIS_JS, FIND_SUBMIT_JS, PAGE_EVIDENCE_JS, snapshot
-from yahbah.agent.discover import PAGE_TEXT_JS, StageFailed
+from yahbah.agent.discover import CAPTCHA_RESPONSES, CAPTCHA_VENDOR_WIDGETS, PAGE_TEXT_JS, StageFailed, Trace
 from yahbah.agent.fill import (
     Beat,
     FillContext,
@@ -68,6 +71,50 @@ ROUND_SECONDS = 4.0            # one observation window
 POLL_SECONDS = 0.4
 IN_FLIGHT_EXTRA_SECONDS = 20.0  # a spinner, aria-busy or a disabled submit control extends the window this far
 ENABLE_WAIT_SECONDS = 3.0      # a disabled submit control gets this long to become enabled
+CAPTCHA_WAIT_SECONDS = 15.0    # ... and this long after its captcha checkbox was clicked
+
+# Where a one-click captcha checkbox sits in its widget: (the checkbox centre's offset from the widget's left
+# edge, the widget's natural height; the checkbox is vertically centred in it). Turnstile measured on Greenhouse
+# (2026-12-09, headless Chrome): a 300x65 box, the 24px checkbox spanning x 9-33, y 21-44, so its centre is
+# (21, 32). hCaptcha's and reCAPTCHA v2's ~78px anchors are from their published layouts, not measured.
+CHECKBOX_AT: dict[str, tuple[int, int]] = {"turnstile": (21, 65), "hcaptcha": (30, 78), "recaptcha": (28, 78)}
+
+# The first visible captcha widget, scrolled into view: {vendor, x, y, w, h} (its viewport box) and the viewport
+# size {vw, vh}, or null. Pages with `scroll-behavior: smooth` (Greenhouse) animate every scroll, including the
+# submit locator's own: the box is read only once it holds still (a running scroll first, then ours, which is
+# instant), or the click would land where the widget used to be. Bounded: at most ~2 s per settle.
+FIND_CAPTCHA_JS = r"""
+(async (vendors) => {
+  const vis = (el) => { const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden'; };
+  const settle = async (el) => {
+    let r = el.getBoundingClientRect();
+    for (let i = 0, still = 0; i < 40 && still < 2; i++) {
+      await new Promise((ok) => setTimeout(ok, 50));
+      const n = el.getBoundingClientRect();
+      still = n.top === r.top && n.left === r.left ? still + 1 : 0;
+      r = n;
+    }
+    return r;
+  };
+  for (const [vendor, sels] of Object.entries(vendors)) for (const sel of sels) {
+    const el = [...document.querySelectorAll(sel)].find(vis);
+    if (!el) continue;
+    await settle(el);
+    el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+    const r = await settle(el);
+    return JSON.stringify({ vendor, x: r.left, y: r.top, w: r.width, h: r.height,
+                            vw: window.innerWidth, vh: window.innerHeight });
+  }
+  return null;
+})(__VENDORS__)
+""".replace("__VENDORS__", json.dumps(CAPTCHA_VENDOR_WIDGETS))
+
+# The widget's token: true when its response field holds one, false when the field is there and empty, null when
+# the page has no such field. Only the token says the checkbox passed: Greenhouse enables its submit control when
+# Turnstile reports a *failure* too (seen live 2026-12-09), and a submit without the token is refused server-side.
+CAPTCHA_TOKEN_JS = r"""((sel) => { const f = [...document.querySelectorAll(sel)];
+  return f.length ? f.some((e) => (e.value || '').trim() !== '') : null; })(%s)"""
 
 # Verification-code inputs, tagged data-ja-field="code-<i>"; returns how many.
 # One box per character (maxlength=1, at least 4 of them), else a one-time-code input.
@@ -290,29 +337,117 @@ class Located:
     node: object  # browser-use DOM node
 
 
-async def locate_submit(session: BrowserSession, board: BoardProfile) -> Located:
-    """The submit control, found by the shared classifier (or the board's hook) and tagged submit-cta.
-    StageFailed submit_button_not_found when there is none, or only step buttons, or only a disabled one."""
+@dataclass
+class CaptchaCheckbox:
+    """The one captcha checkbox click a submit may make: once per submit_and_verify, never solved or re-clicked."""
+    trace: Trace
+    clicked: str | None = None  # the vendor whose checkbox was clicked
+
+
+async def _find_submit(session: BrowserSession, board: BoardProfile) -> dict:
+    """One lookup: {text, disabled, found} (text None: nothing to click), the control tagged submit-cta."""
+    if board.submit_button_js:  # (the generic locator clears old tags itself)
+        await run_js(session, "document.querySelectorAll('[data-ja-field=\"submit-cta\"]')"
+                              ".forEach((e) => { delete e.dataset.jaField; })")
+    raw = await run_js(session, board.submit_button_js or FIND_SUBMIT_JS)
+    if not board.submit_button_js:
+        return json.loads(raw)
+    # a board hook returns the control's text, or null; the classifier still vets it
+    found = {"text": raw, "disabled": False, "found": []}
+    if raw:
+        tagged = json.loads(await run_js(session, f"({CLASSIFY_THIS_JS}).call("
+                                                  "document.querySelector('[data-ja-field=\"submit-cta\"]'))"))
+        found["found"] = [f"{tagged['kind']}: {raw}"]
+        if tagged["kind"] == "advance":
+            found["text"] = None  # a step button is never the final submit, whoever picked it
+    return found
+
+
+async def _until_enabled(session: BrowserSession, board: BoardProfile, seconds: float) -> dict:
+    """Poll the submit control until it is enabled (or gone) or `seconds` pass; the last lookup."""
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + ENABLE_WAIT_SECONDS
+    deadline = loop.time() + seconds
     while True:
-        if board.submit_button_js:  # (the generic locator clears old tags itself)
-            await run_js(session, "document.querySelectorAll('[data-ja-field=\"submit-cta\"]')"
-                                  ".forEach((e) => { delete e.dataset.jaField; })")
-        raw = await run_js(session, board.submit_button_js or FIND_SUBMIT_JS)
-        if board.submit_button_js:  # a board hook returns the control's text, or null; the classifier still vets it
-            found = {"text": raw, "disabled": False, "found": []}
-            if raw:
-                tagged = json.loads(await run_js(session, f"({CLASSIFY_THIS_JS}).call("
-                                                          "document.querySelector('[data-ja-field=\"submit-cta\"]'))"))
-                found["found"] = [f"{tagged['kind']}: {raw}"]
-                if tagged["kind"] == "advance":
-                    found["text"] = None  # a step button is never the final submit, whoever picked it
-        else:
-            found = json.loads(raw)
+        found = await _find_submit(session, board)
         if not (found["text"] and found.get("disabled")) or loop.time() >= deadline:
-            break
-        await asyncio.sleep(POLL_SECONDS)  # often enabled a moment after the last field is valid
+            return found
+        await asyncio.sleep(POLL_SECONDS)
+
+
+async def _token(session: BrowserSession, vendor: str) -> bool | None:
+    return await run_js(session, CAPTCHA_TOKEN_JS % json.dumps(CAPTCHA_RESPONSES[vendor]))
+
+
+async def _until_passed(session: BrowserSession, board: BoardProfile, vendor: str) -> tuple[dict, bool]:
+    """After the checkbox click: poll until the widget has its token and the submit control is enabled, or
+    CAPTCHA_WAIT_SECONDS pass; (the last lookup, passed). A page without a response field has only the enabled
+    control to go by. Once the token is there the control gets ENABLE_WAIT_SECONDS more to enable."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + CAPTCHA_WAIT_SECONDS
+    while True:
+        found = await _find_submit(session, board)
+        enabled = bool(found["text"]) and not found.get("disabled")
+        token = await _token(session, vendor)
+        passed = bool(token) or (token is None and enabled)
+        if (passed and enabled) or not found["text"]:
+            return found, passed
+        if token:
+            deadline = min(deadline, loop.time() + ENABLE_WAIT_SECONDS)
+        if loop.time() >= deadline:
+            return found, passed
+        await asyncio.sleep(POLL_SECONDS)
+
+
+async def _pass_captcha(session: BrowserSession, board: BoardProfile, found: dict, captcha: CaptchaCheckbox) -> dict:
+    """A visible one-click captcha checkbox (Turnstile, hCaptcha, reCAPTCHA v2) without its token, next to a
+    submit control: click the checkbox once, by coordinates (it lives in the vendor's cross-origin iframe, for
+    Turnstile behind a closed shadow root: the widget's box is all the page shows), then wait for the token and
+    an enabled control. Returns the control as found then; with no widget, or one that already passed (or keeps
+    no response field) next to an enabled control, `found` unchanged. StageFailed captcha when the checkbox
+    didn't pass (a puzzle, a refusal: no token, whatever the page did with its control) or was already clicked."""
+    widget = json.loads(await run_js(session, FIND_CAPTCHA_JS) or "null")
+    if widget is None:
+        return found
+    vendor = widget["vendor"]
+    token = await _token(session, vendor)
+    if token or (token is None and not found.get("disabled")):
+        return found  # passed (a still disabled control is held by something else), or nothing to go by
+    if captcha.clicked:  # once per submit, whatever the page shows now
+        raise StageFailed("captcha", f"{vendor} checkbox did not pass after its one click; no token")
+    offset, height = CHECKBOX_AT[vendor]
+    x, y = round(widget["x"] + offset), round(widget["y"] + min(widget["h"], height) / 2)
+    if not (0 <= x < widget["vw"] and 0 <= y < widget["vh"]):  # a click there would land on nothing (or elsewhere)
+        raise StageFailed("captcha", f"the {vendor} checkbox could not be scrolled into view (at {x}, {y})")
+    t = time.time()
+    captcha.clicked = vendor  # before the click: one that raised may still have landed
+    try:
+        ev = session.event_bus.dispatch(ClickCoordinateEvent(coordinate_x=x, coordinate_y=y, force=True))
+        await ev
+        await ev.event_result(raise_if_any=True, raise_if_none=False)
+    except Exception as exc:
+        raise StageFailed("captcha", f"clicking the {vendor} checkbox failed "
+                                     f"({type(exc).__name__}: {exc})"[:500]) from exc
+    logger.info(f"[submit] clicked the {vendor} checkbox at ({x}, {y})")
+    found, passed = await _until_passed(session, board, vendor)
+    enabled = bool(found["text"]) and not found.get("disabled")
+    control = "submit control gone" if not found["text"] else "submit control " + ("enabled" if enabled else
+                                                                                  "still disabled")
+    captcha.trace.add("submit", "code", t, f"captcha checkbox clicked: {vendor}; "
+                                           f"{'passed' if passed else 'did not pass'}, {control}")
+    if not passed:
+        raise StageFailed("captcha", f"{vendor} checkbox did not pass; " + (
+            "no token, though the page enabled its submit control" if enabled
+            else "submit control stays disabled"))
+    return found
+
+
+async def locate_submit(session: BrowserSession, board: BoardProfile, captcha: CaptchaCheckbox) -> Located:
+    """The submit control, found by the shared classifier (or the board's hook) and tagged submit-cta.
+    StageFailed submit_button_not_found when there is none, or only step buttons, or only a disabled one;
+    StageFailed captcha when a visible captcha checkbox has no token and its one click didn't give it one."""
+    found = await _until_enabled(session, board, ENABLE_WAIT_SECONDS)  # often enabled a moment after the last field
+    if found["text"]:
+        found = await _pass_captcha(session, board, found, captcha)
     seen = ("; saw: " + ", ".join(found["found"][:6]))[:300] if found.get("found") else ""
     if not found["text"]:
         raise StageFailed("submit_button_not_found", f"no submit control found on the form{seen}")
@@ -443,7 +578,7 @@ def _why_unverified(ev: SubmissionEvidence, verdict: Verdict) -> str:
 
 async def _verify(session: BrowserSession, board: BoardProfile, ctx: FillContext, email: str, baseline: Baseline,
                   rec: _Recorder, clicks: int, epoch: int, map_new_fields: MapNewFields | None,
-                  beat: Beat) -> SubmitResult:
+                  beat: Beat, captcha: CaptchaCheckbox) -> SubmitResult:
     max_rounds = max(1, settings.submit_max_attempts)
     gmail: GmailClient | None = None
     tried: set[str] = set()      # verification-code emails used so far
@@ -514,7 +649,7 @@ async def _verify(session: BrowserSession, board: BoardProfile, ctx: FillContext
             if still := await current_problems(session, ctx):
                 raise StageFailed("fill_failed", "; ".join(still)[:1000])
             try:
-                located = await locate_submit(session, board)
+                located = await locate_submit(session, board, captcha)
             except StageFailed as exc:  # after the claim this is no longer "no button": the outcome is unknown
                 raise StageFailed("submit_unverified", f"cannot click submit again: {exc.detail}") from exc
         else:  # code_prompt
@@ -530,7 +665,7 @@ async def _verify(session: BrowserSession, board: BoardProfile, ctx: FillContext
             await enter_code(session, found.code, ev.code_inputs)
             entered = found.message_id
             try:
-                located = await locate_submit(session, board)
+                located = await locate_submit(session, board, captcha)
             except StageFailed:
                 located = None  # the code page may submit on its own, or through a control we don't know
         if located:
@@ -549,16 +684,19 @@ async def submit_and_verify(
     map_new_fields: MapNewFields | None = None,
     beat: Beat = lambda _: None,
     record: Record | None = None,
+    trace: Trace | None = None,
 ) -> SubmitResult:
     """Submit the filled form and prove it went through, or raise StageFailed.
 
     claim: called once, after the submit control is located and right before the first click; False means
       another run holds the claim (StageFailed claim_denied, nothing clicked).
     record: called with a JSON-serializable evidence dict per observation (documented in wiki modules/agent.md).
-    Before the claim failures are ordinary (needs_answer, fill_failed, submit_button_not_found, claim_denied).
-    After it, anything but verified success is StageFailed, mostly submit_unverified: the caller ends the run
-    SUBMIT_UNCERTAIN and never clicks submit for it again.
+    trace: gets a row when a captcha checkbox is clicked (at most once per call).
+    Before the claim failures are ordinary (needs_answer, fill_failed, submit_button_not_found, captcha,
+    claim_denied). After it, anything but verified success is StageFailed, mostly submit_unverified: the caller
+    ends the run SUBMIT_UNCERTAIN and never clicks submit for it again.
     """
+    captcha = CaptchaCheckbox(trace or Trace())
     clicks = 0
     epoch = int(time.time())
     ctx.locked = map_new_fields is None  # no mapper: the mappings are the approved answers, the form must match them
@@ -574,7 +712,7 @@ async def submit_and_verify(
         baseline = await read_baseline(session, ctx, already_attempted)
     else:
         await gate(session, ctx, map_new_fields, beat)
-        located = await locate_submit(session, board)
+        located = await locate_submit(session, board, captcha)
         baseline = await read_baseline(session, ctx, already_attempted)  # the form as it is when the click goes out
         beat("submit: claiming the submission")
         if not await claim():
@@ -589,7 +727,7 @@ async def submit_and_verify(
     rec = _Recorder(record, baseline, "verify_only" if already_attempted else "first")
 
     try:
-        return await _verify(session, board, ctx, email, baseline, rec, clicks, epoch, map_new_fields, beat)
+        return await _verify(session, board, ctx, email, baseline, rec, clicks, epoch, map_new_fields, beat, captcha)
     except StageFailed:
         raise
     except Exception as exc:  # after the claim an unexpected error means "outcome unknown", not "retry"

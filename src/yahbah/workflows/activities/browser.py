@@ -24,7 +24,6 @@ import uuid
 from dataclasses import asdict
 
 from browser_use.browser import BrowserSession
-from sqlalchemy import select
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
@@ -37,6 +36,7 @@ from yahbah.agent.submit import submit_and_verify
 from yahbah.agent.tools import get_form_schema, run_js
 from yahbah.credentials import generate_email_alias
 from yahbah.db.models import ApplicantProfile, ApplicationRun
+from yahbah.db.profile import Applicant, load_applicant
 from yahbah.db.session import AsyncSessionLocal
 from yahbah.llm.answers import AnswerEngine, JobContext, NeedsAnswer
 from yahbah.llm.logs import use_run_log_dir
@@ -102,12 +102,10 @@ async def _stage_failed(run_id: str, exc: StageFailed | NeedsAnswer) -> Applicat
     return _app_error(exc)
 
 
-async def _load_profile() -> ApplicantProfile:
-    async with AsyncSessionLocal() as session:
-        profile = (await session.execute(select(ApplicantProfile).limit(1))).scalar_one_or_none()
-        if profile is None:
-            raise RuntimeError("No ApplicantProfile found. Run scripts/seed_profile.py first.")
-        return profile
+def _submit_error(err: ApplicationError, attempted: bool, *, non_retryable: bool) -> ApplicationError:
+    """submit_activity's error, telling the workflow whether this attempt may have claimed (and so clicked):
+    a `captcha` with submit_attempted False may be rerun headed (contract §2); anything else never is."""
+    return ApplicationError(err.message, {"submit_attempted": attempted}, type=err.type, non_retryable=non_retryable)
 
 
 async def _screenshot(run_id: str, label: str, **metadata) -> None:
@@ -171,7 +169,7 @@ async def _session_with_form(run_id: str, job_url: str, schema: FormSchema | Non
     return session
 
 
-def _map_new_fields(run_id: str, review_round: int, profile: ApplicantProfile, ctx: FillContext, job: JobContext,
+def _map_new_fields(run_id: str, review_round: int, applicant: Applicant, ctx: FillContext, job: JobContext,
                     account_email: str | None):
     """Answers for fields that appear while filling, and re-answers for planned values that matched no option
     (rows with `feedback`): the same answer engine as MAP_ANSWERS, the form's other answers as prior context."""
@@ -180,7 +178,8 @@ def _map_new_fields(run_id: str, review_round: int, profile: ApplicantProfile, c
         feedback = {r["key"]: r["feedback"] for r in rows if r.get("feedback")}
         prior = [m for k, m in ctx.mappings.items() if k not in keys]
         plan = await AnswerEngine().plan([field_from_row(r) for r in rows], job,
-                                         load_catalog(profile, account_email), prior=prior, feedback=feedback)
+                                         load_catalog(applicant.profile, applicant.personal_path, account_email),
+                                         prior=prior, feedback=feedback)
         await persist_answer_plan(run_id, plan, "fill", review_round)
         plan.raise_if_blocked()
         return [asdict(m) for m in plan.mappings]
@@ -239,8 +238,8 @@ async def discover_activity(input: DiscoverInput) -> DiscoverOutput:
     _save_trace(input.run_id, trace)
 
     # A trackable alias per application: company replies are matched back to this run by it.
-    profile = await _load_profile()
-    email = await generate_email_alias(profile.email, input.job_url)
+    applicant = await load_applicant(input.run_id)
+    email = await generate_email_alias(applicant.profile.email, input.job_url)
     await store_credentials_activity(input.run_id, email, None)
 
     job = result.job
@@ -306,9 +305,10 @@ async def fill_activity(input: FillInput) -> FillOutput:
     trace = Trace()
     schema = _schema_from_dict(input.form_schema_dict)
     board = boards.by_name(schema.board)
-    profile = await _load_profile()
-    ctx = _fill_context(schema, input.field_mappings, profile, input.cover_letter_path, input.cover_letter_text)
-    map_new = None if input.refill else _map_new_fields(input.run_id, input.review_round, profile, ctx,
+    applicant = await load_applicant(input.run_id)
+    ctx = _fill_context(schema, input.field_mappings, applicant.profile, input.cover_letter_path,
+                        input.cover_letter_text)
+    map_new = None if input.refill else _map_new_fields(input.run_id, input.review_round, applicant, ctx,
                                                          job_context(input), input.account_email)
     registry = SessionRegistry.instance()
     try:
@@ -353,7 +353,7 @@ async def submit_activity(input: SubmitInput) -> SubmitOutput:
     workflow_id = activity.info().workflow_id
     schema = _schema_from_dict(input.form_schema_dict)
     board = boards.by_name(schema.board)
-    profile = await _load_profile()
+    profile = (await load_applicant(input.run_id)).profile
     ctx = _fill_context(schema, input.field_mappings, profile, input.cover_letter_path, input.cover_letter_text)
     ctx.written = dict(input.written)
     ctx.baseline = input.baseline  # the approved re-fill's (a re-fill below takes its own)
@@ -363,6 +363,12 @@ async def submit_activity(input: SubmitInput) -> SubmitOutput:
 
     registry = SessionRegistry.instance()
     session = registry.get(input.run_id)
+    if session is not None and input.headed and getattr(session.browser_profile, "headless", None) is True:
+        # A headed submit (the run's mode, or the workflow's headed rerun after a headless captcha) never
+        # reuses a headless browser: re-opened headed below, as after a lost browser.
+        activity.logger.warning(f"[session] run {input.run_id}: live browser is headless; re-opening headed")
+        await registry.close(input.run_id)
+        session = None
     if session is None:
         if already:
             # Never re-submit blind: the earlier attempt may have gone through.
@@ -379,7 +385,8 @@ async def submit_activity(input: SubmitInput) -> SubmitOutput:
             session = await _session_with_form(input.run_id, input.job_url, mapped, trace, headed=input.headed)
             problems = await fill_form(session, board, ctx, map_new_fields=None, beat=beat)
         except (StageFailed, NeedsAnswer) as exc:
-            raise await _stage_failed(input.run_id, exc) from exc
+            err = await _stage_failed(input.run_id, exc)
+            raise _submit_error(err, already, non_retryable=err.non_retryable) from exc
         finally:
             _save_trace(input.run_id, trace)
         if new := _required_unmapped(ctx):
@@ -403,28 +410,44 @@ async def submit_activity(input: SubmitInput) -> SubmitOutput:
             f.write(json.dumps(round_evidence, ensure_ascii=False, default=str) + "\n")
         await register_evidence()
 
+    trace = Trace()  # the submit stage's own rows (a captcha checkbox click); a re-fill above saved its own
+    claim_called = False  # set before the claim's transaction: a claim that raised may still have committed
+
+    async def claim() -> bool:
+        nonlocal claim_called
+        claim_called = True
+        return await claim_submission(input.run_id, workflow_id, run.job_posting_id)
+
     try:
         result = await submit_and_verify(
             session, board, ctx,
             email=input.account_email,
             already_attempted=already,
-            claim=lambda: claim_submission(input.run_id, workflow_id, run.job_posting_id),
+            claim=claim,
             record=record,
             map_new_fields=None,  # after the claim nothing new is mapped (contract §4)
             beat=beat,
+            trace=trace,
         )
     except (StageFailed, NeedsAnswer) as exc:
-        await _screenshot(input.run_id, "submit_failed")
+        await _screenshot(input.run_id, "submit_failed_headed" if input.headed else "submit_failed",
+                          headed=input.headed)
         # Never retried: once submit may have been clicked the run ends SUBMIT_UNCERTAIN (its claim is recorded).
+        # A `captcha` raised before the claim (locate_submit) says submit_attempted False; one raised after the
+        # click (a blocker the post-submit model names) says True, so the workflow never reruns it.
         err = await _stage_failed(input.run_id, exc)
-        raise ApplicationError(err.message, type=err.type, non_retryable=True) from exc
+        raise _submit_error(err, already or claim_called, non_retryable=True) from exc
     finally:
         try:
             await register_evidence()  # (if every registration during the rounds failed)
         except Exception as exc:
             activity.logger.error(f"[submit] run {input.run_id}: submit evidence not registered: {exc}")
+        try:
+            _save_trace(input.run_id, trace)
+        except OSError as exc:
+            activity.logger.error(f"[submit] run {input.run_id}: trace not saved: {exc}")
 
-    await _screenshot(input.run_id, "confirmation")
+    await _screenshot(input.run_id, "confirmation", headed=input.headed)
     for artifact_type, filename, content in (("confirmation", "confirmation.txt", result.confirmation_text),
                                              ("confirmation_html", "confirmation.html", result.confirmation_html)):
         if content:

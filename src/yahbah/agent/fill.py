@@ -61,10 +61,23 @@ READ_VALUES_JS = r"""
 ((keys) => {
   const txt = (el) => (el?.innerText || el?.textContent || '').replace(/\s+/g, ' ').trim();
   // What a widget displays, without screen-reader announcements (live regions such as React-select's
-  // transient "option Yes, selected."): those aren't its value.
-  const shown = (el) => {
+  // transient "option Yes, selected.": those aren't its value) and without the field's own caption: <label>s,
+  // <legend>s and whatever the control's aria-labelledby / aria-describedby name (a long label or help text
+  // must not push the chosen value out of the slice or be mistaken for it). `key` tags the control inside `el`.
+  const shown = (el, key) => {
     const clone = el.cloneNode(true);
     clone.querySelectorAll('[aria-live], [role=status], [role=log], [role=alert]').forEach((n) => n.remove());
+    const own = key ? clone.querySelector(`[data-ja-field="${key}"]`) : null;
+    const captions = [...clone.querySelectorAll('label, legend')];
+    if (own) {
+      for (const attr of ['aria-labelledby', 'aria-describedby']) {
+        for (const id of (own.getAttribute(attr) || '').split(/\s+/).filter(Boolean)) {
+          captions.push(...clone.querySelectorAll(`[id="${CSS.escape(id)}"]`));
+        }
+      }
+    }
+    // never the control itself, or something holding it (a label wrapping the widget)
+    captions.filter((n) => !own || (n !== own && !n.contains(own) && !own.contains(n))).forEach((n) => n.remove());
     return (clone.textContent || '').replace(/\s+/g, ' ').trim();
   };
   const labelOf = (el) => (el.labels?.length ? txt(el.labels[0]) : '') || el.getAttribute('aria-label') || el.value || '';
@@ -93,12 +106,14 @@ READ_VALUES_JS = r"""
       out[key] = { value: el.selectedOptions[0] ? el.selectedOptions[0].text.trim() : '' };
     } else if (type === 'file') {
       out[key] = { value: [...(el.files || [])].map((f) => f.name).join(', '), files: (el.files || []).length,
-                   shown: shown(container(el)).slice(0, 300) };
+                   shown: shown(container(el), key).slice(0, 300) };
     } else if (type === 'radio' || type === 'checkbox') {
       const group = el.name ? [...document.getElementsByName(el.name)] : [el];
       out[key] = { value: group.filter((g) => g.checked).map(labelOf).join(', '), checked: group.some((g) => g.checked) };
     } else if (el.getAttribute('role') === 'combobox') {
-      out[key] = { value: shown(container(el)).slice(0, 300) };
+      // The widget's displayed value, not its caption. Never el.value: on a list widget that is the search text
+      // typed so far, not a committed choice.
+      out[key] = { value: shown(container(el), key).slice(0, 300) };
     } else {
       out[key] = { value: el.value ?? txt(el) };
     }
@@ -497,8 +512,11 @@ def value_ok(f: dict, written: str, actual: dict) -> bool:
     ftype = f.get("type")
     want = norm(written)
     if ftype == "file":
+        # `written` is the file name (what upload_file returns), or the full path when the upload itself failed
+        # (fill_keys keeps the intended value): the page shows only the name either way.
+        name = norm(os.path.basename(written))
         # The input may be gone (widgets swap it for the file name): its tagged container still shows it.
-        return actual.get("files", 0) > 0 or (bool(want) and want in norm(actual.get("shown") or ""))
+        return actual.get("files", 0) > 0 or (bool(name) and name in norm(actual.get("shown") or ""))
     if actual.get("missing"):
         return False
     if ftype == "checkbox" and written in ("checked", "unchecked"):

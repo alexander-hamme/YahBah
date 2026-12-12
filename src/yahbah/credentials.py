@@ -60,7 +60,10 @@ async def generate_email_alias(base_email: str, job_url: str) -> str:
     user@gmail.com → user+job-a7f2@gmail.com
 
     Starts with a 4-char hash; extends by one character on each collision
-    (like Git short SHAs) up to 8 chars max.
+    (like Git short SHAs) up to 8 chars. Every run of the same job takes the
+    next length, so the hash prefixes run out after five runs; after that a
+    random 4-char tag follows the full prefix. Never returns an alias a run
+    already holds.
     """
     from yahbah.db.models import ApplicationRun
     from yahbah.db.session import AsyncSessionLocal
@@ -69,20 +72,20 @@ async def generate_email_alias(base_email: str, job_url: str) -> str:
     digest = _full_hash(ats, company, job_id)
     local, domain = base_email.split("@", 1)
 
-    async with AsyncSessionLocal() as session:
+    def tags():
         for length in range(_MIN_HASH_LEN, _MAX_HASH_LEN + 1):
-            tag = digest[:length]
-            candidate = f"{local}+job-{tag}@{domain}"
-            result = await session.execute(
-                select(ApplicationRun.id).where(
-                    ApplicationRun.account_email == candidate
-                )
-            )
-            if result.scalar_one_or_none() is None:
-                return candidate
+            yield digest[:length]
+        while True:
+            yield f"{digest[:_MAX_HASH_LEN]}{secrets.token_hex(2)}"
 
-    # Extremely unlikely: all lengths collided. Use full 8-char hash.
-    return f"{local}+job-{digest[:_MAX_HASH_LEN]}@{domain}"
+    async with AsyncSessionLocal() as session:
+        for tag in tags():
+            candidate = f"{local}+job-{tag}@{domain}"
+            taken = (await session.execute(
+                select(ApplicationRun.id).where(ApplicationRun.account_email == candidate).limit(1)
+            )).first()
+            if taken is None:
+                return candidate
 
 
 def generate_password() -> str:

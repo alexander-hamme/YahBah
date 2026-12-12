@@ -189,13 +189,25 @@ GONE_STATUSES = {404, 410}
 INERT_MAX_CONTROLS = 5
 # How long a status-only verdict must keep holding before it's trusted (a slow app renders late).
 STATUS_RECHECK_SECS = 3.0
-# Visible human-verification widgets on the site's own page (not the invisible reCAPTCHA v3 badge).
-CAPTCHA_WIDGETS = ", ".join([
-    'iframe[src*="/recaptcha/api2/anchor"]:not([src*="size=invisible"])',
-    'iframe[src*="/recaptcha/enterprise/anchor"]:not([src*="size=invisible"])',
-    'iframe[src*="hcaptcha.com"][src*="checkbox"]', ".h-captcha iframe",
-    'iframe[src*="challenges.cloudflare.com"]', ".cf-turnstile",
-])
+# Visible human-verification widgets on the site's own page (not the invisible reCAPTCHA v3 badge), by
+# vendor, most precise first: the checkbox iframe, then the container that holds it when the iframe sits
+# in a closed shadow root (Turnstile: the vendor's `.cf-turnstile`, or a site's own mount point such as
+# Greenhouse's `div#cf-turnstile`). Visible means a non-zero box: a mount point not yet rendered into is
+# a full-width div 0px high. The submit stage clicks a one-click checkbox once (submit.py).
+CAPTCHA_VENDOR_WIDGETS: dict[str, tuple[str, ...]] = {
+    "recaptcha": ('iframe[src*="/recaptcha/api2/anchor"]:not([src*="size=invisible"])',
+                  'iframe[src*="/recaptcha/enterprise/anchor"]:not([src*="size=invisible"])'),
+    "hcaptcha": ('iframe[src*="hcaptcha.com"][src*="checkbox"]', ".h-captcha iframe"),
+    "turnstile": ('iframe[src*="challenges.cloudflare.com"]', '[id^="cf-turnstile"]', ".cf-turnstile",
+                  '[data-sitekey][class*="turnstile" i]'),
+}
+CAPTCHA_WIDGETS = ", ".join(sel for sels in CAPTCHA_VENDOR_WIDGETS.values() for sel in sels)
+# The hidden field each widget fills with its token once the checkbox passed.
+CAPTCHA_RESPONSES: dict[str, str] = {
+    "recaptcha": 'textarea[name="g-recaptcha-response"]',
+    "hcaptcha": 'textarea[name="h-captcha-response"]',
+    "turnstile": 'input[name="cf-turnstile-response"]',
+}
 # Advisory only: decided after the tiers fail, since a guest-apply path may exist.
 LATE_REASONS = {"captcha", "login_wall"}
 
@@ -204,7 +216,8 @@ LATE_REASONS = {"captcha", "login_wall"}
 PAGE_EVIDENCE_JS = r"""
 (() => {
   const vis = (el) => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
-  const count = (sel) => [...document.querySelectorAll(sel)].filter(vis).length;
+  const boxed = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const count = (sel, shown = vis) => [...document.querySelectorAll(sel)].filter(shown).length;
   return JSON.stringify({
     url: location.href,
     status: (performance.getEntriesByType('navigation')[0] || {}).responseStatus || null,
@@ -212,7 +225,7 @@ PAGE_EVIDENCE_JS = r"""
     text: ((document.body && document.body.innerText) || '').slice(0, 5000),
     html: document.documentElement.outerHTML.slice(0, 200000),
     controls: count('a[href], button, input:not([type=hidden]), select, textarea, [role=button], [role=link]'),
-    captcha_widgets: count(__CAPTCHA__),
+    captcha_widgets: count(__CAPTCHA__, boxed),
     password_fields: count('input[type=password]'),
   });
 })()

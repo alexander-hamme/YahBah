@@ -1,6 +1,7 @@
 """The run-level `headed` flag (contract §2, "Headed fallback"): a run that discover moved to the
 headed fallback browser stays headed for every later browser stage, across review waits; the
-`browser_headed_fallback` setting is snapshotted at run creation; a retry starts headless.
+`browser_headed_fallback` setting is snapshotted at run creation; a retry starts headless; a headless
+SUBMIT that fails `captcha` before its claim runs once more headed.
 
 Workflow tests: the real workflow and worker, stub browser/LLM activities (as in
 test_workflow_lifecycle.py). Compatibility tests: old-shape payloads through Temporal's own data
@@ -104,6 +105,145 @@ async def test_a_retried_run_starts_headless(workflows, db, runtime_settings) ->
     [discover] = workflows.stubs.calls_to("discover_activity", retry)
     assert "headed" not in discover.input, "discover has no headed input: it always opens headless first"
     assert [c.input.get("headed") for c in browser_calls(workflows, retry)] == [False, False]
+
+
+# ── the headed SUBMIT rerun after a headless captcha ──────────────────────────
+
+def captcha(submit_attempted: bool | None = False) -> ApplicationError:
+    """submit_activity's captcha failure; submit_attempted None: an error without the detail."""
+    details = () if submit_attempted is None else ({"submit_attempted": submit_attempted},)
+    return ApplicationError("turnstile checkbox did not pass; no token", *details, type="captcha",
+                            non_retryable=True)
+
+
+def submits_failing(workflows, db, *, headless: ApplicationError | None, headed: ApplicationError | None) -> list:
+    """submit_activity raising `headless` / `headed` by its input (None: success); returns the current_state
+    the run had at each submit call."""
+    states = []
+
+    async def submit(call):
+        states.append((await db.run(call.run_id))["current_state"])
+        error = headed if call.input.get("headed") else headless
+        if error is not None:
+            raise error
+        return workflows.stubs.default(call)
+
+    workflows.stubs.on("submit_activity", submit)
+    return states
+
+
+async def approved_run(workflows, *, timeout: float = 60) -> tuple:
+    run_id = await workflows.enqueue()
+    await workflows.wait_status(run_id, "AWAITING_REVIEW")
+    await approve(workflows, run_id, 1)
+    return run_id, await workflows.wait_closed(run_id, timeout=timeout)
+
+
+def submit_and_close_calls(workflows, run_id) -> list[tuple[str, bool | None]]:
+    return [(c.name, c.input.get("headed")) for c in workflows.stubs.calls
+            if c.run_id == str(run_id) and c.name in ("submit_activity", "close_session_activity")]
+
+
+async def test_a_headless_captcha_before_the_claim_reruns_submit_once_headed(workflows, db, runtime_settings) -> None:
+    runtime_settings.set(submission_mode="review", browser_headed_fallback=True)
+    states = submits_failing(workflows, db, headless=captcha(), headed=None)
+    run_id, closed = await approved_run(workflows)
+
+    assert closed == WorkflowExecutionStatus.COMPLETED
+    assert (await db.run(run_id))["status"] == "COMPLETED"
+    # The headless browser is closed first, so the rerun opens a fresh headed one (re-discover, approved re-fill).
+    assert submit_and_close_calls(workflows, run_id) == [
+        ("submit_activity", False), ("close_session_activity", None), ("submit_activity", True)]
+    assert states == ["SUBMIT", "SUBMIT_HEADED"], "the run page doesn't show that submit went headed"
+    first, second = workflows.stubs.calls_to("submit_activity", run_id)
+    assert {k: v for k, v in first.input.items() if k != "headed"} == {
+        k: v for k, v in second.input.items() if k != "headed"}, "the rerun must submit the same approved answers"
+
+
+async def test_a_headed_rerun_that_fails_captcha_again_fails_the_run(workflows, db, runtime_settings) -> None:
+    runtime_settings.set(submission_mode="review", browser_headed_fallback=True)
+    submits_failing(workflows, db, headless=captcha(), headed=captcha())
+    run_id, closed = await approved_run(workflows)
+
+    assert closed == WorkflowExecutionStatus.FAILED
+    run = await db.run(run_id)
+    assert (run["status"], run["failure_reason"]) == ("FAILED", "captcha")
+    assert [h for name, h in submit_and_close_calls(workflows, run_id) if name == "submit_activity"] == [False, True]
+
+
+async def test_without_the_fallback_setting_a_headless_captcha_fails_the_run(workflows, db, runtime_settings) -> None:
+    runtime_settings.set(submission_mode="review", browser_headed_fallback=False)
+    submits_failing(workflows, db, headless=captcha(), headed=None)
+    run_id, closed = await approved_run(workflows)
+
+    assert closed == WorkflowExecutionStatus.FAILED
+    run = await db.run(run_id)
+    assert (run["status"], run["failure_reason"]) == ("FAILED", "captcha")
+    assert [c.input["headed"] for c in workflows.stubs.calls_to("submit_activity", run_id)] == [False]
+
+
+async def test_a_run_already_headed_gets_no_second_submit_for_a_captcha(workflows, db, runtime_settings) -> None:
+    runtime_settings.set(submission_mode="review", browser_headed_fallback=True)
+    discover_headed(workflows)
+    submits_failing(workflows, db, headless=None, headed=captcha())
+    run_id, closed = await approved_run(workflows)
+
+    assert closed == WorkflowExecutionStatus.FAILED
+    run = await db.run(run_id)
+    assert (run["status"], run["failure_reason"]) == ("FAILED", "captcha")
+    assert [c.input["headed"] for c in workflows.stubs.calls_to("submit_activity", run_id)] == [True]
+
+
+@pytest.mark.parametrize("submit_attempted", [True, None], ids=["after_the_claim", "no_detail"])
+async def test_a_captcha_that_may_have_followed_a_click_is_never_rerun(
+        workflows, db, runtime_settings, submit_attempted) -> None:
+    """A captcha the post-submit model names after the click (submit_attempted True), or an error that doesn't
+    say (fail closed): one submit only, whatever the setting."""
+    runtime_settings.set(submission_mode="review", browser_headed_fallback=True)
+    submits_failing(workflows, db, headless=captcha(submit_attempted), headed=None)
+    run_id, closed = await approved_run(workflows)
+
+    assert closed == WorkflowExecutionStatus.FAILED
+    assert (await db.run(run_id))["failure_reason"] == "captcha"
+    assert [c.input["headed"] for c in workflows.stubs.calls_to("submit_activity", run_id)] == [False]
+
+
+def _with_fallback_on(node, switched: list):
+    """The history with the workflow input's browser_headed_fallback switched on (each switch in `switched`)."""
+    if isinstance(node, dict):
+        if node.get("metadata", {}).get("encoding") == base64.b64encode(b"json/plain").decode() and "data" in node:
+            value = json.loads(base64.b64decode(node["data"]))
+            if isinstance(value, dict) and value.get("browser_headed_fallback") is False:
+                switched.append(value["run_id"])
+                node = {**node, "data": base64.b64encode(json.dumps(
+                    {**value, "browser_headed_fallback": True}).encode()).decode()}
+            return node
+        return {k: _with_fallback_on(v, switched) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_with_fallback_on(v, switched) for v in node]
+    return node
+
+
+async def test_a_captcha_failure_recorded_before_the_rerun_existed_replays_unchanged(
+        workflows, db, runtime_settings) -> None:
+    """A history from before the headed rerun: submit failed captcha, then the browser closed and the run ended
+    FAILED. Replayed with the fallback on (where the current code would rerun), the patch marker is missing, so
+    the workflow takes the old path: no nondeterminism error."""
+    from temporalio.worker import Replayer
+
+    from yahbah.workflows.application import ApplicationWorkflow
+
+    runtime_settings.set(submission_mode="review", browser_headed_fallback=False)  # the old code's commands
+    submits_failing(workflows, db, headless=captcha(), headed=None)
+    run_id, closed = await approved_run(workflows)
+    assert closed == WorkflowExecutionStatus.FAILED
+    recorded = await (await workflows.handle(run_id)).fetch_history()
+    switched: list[str] = []
+    old = WorkflowHistory.from_json(recorded.workflow_id, _with_fallback_on(json.loads(recorded.to_json()), switched))
+    assert switched == [str(run_id)]  # the workflow input only
+
+    result = await Replayer(workflows=[ApplicationWorkflow]).replay_workflow(old, raise_on_replay_failure=False)
+    assert result.replay_failure is None, result.replay_failure
 
 
 # ── the setting's snapshot ────────────────────────────────────────────────────

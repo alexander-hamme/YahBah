@@ -108,6 +108,17 @@ def test_value_ok_file_by_input_or_shown_name() -> None:
     assert not value_ok(file, "resume.pdf", {"files": 0, "value": "", "shown": "Attach Dropbox"})
 
 
+def test_value_ok_file_written_as_a_full_path_is_matched_by_its_name() -> None:
+    """fill_keys keeps the intended full path as `written` when the upload failed; the page only ever shows the name
+    (live run 6b683492: a retry reported the cover letter as a mismatch although it was attached)."""
+    file = {"type": "file"}
+    path = "/abs/path/Name.pdf"
+    assert value_ok(file, path, {"files": 0, "shown": "Cover LetterName.pdf"})
+    assert value_ok(file, path, {"missing": True, "value": "", "shown": "Name.pdf Remove"})
+    assert not value_ok(file, path, {"files": 0, "shown": "Cover LetterAttach"})
+    assert not value_ok(file, path, {"files": 0, "shown": "Cover Letter/abs/path"})  # the directory is not the file
+
+
 def test_value_ok_checkbox() -> None:
     box = {"type": "checkbox"}
     assert value_ok(box, "checked", {"checked": True})

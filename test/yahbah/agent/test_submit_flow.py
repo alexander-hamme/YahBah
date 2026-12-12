@@ -7,11 +7,11 @@ import json
 import pytest
 
 from harness.browser import load
-from harness.forms import APPLICANT_EMAIL, Claim, cap_submit_waits, context_for, filled_form
+from harness.forms import APPLICANT_EMAIL, Claim, cap_submit_waits, context_for, filled_form, page_count
 from harness.llm import verdict
 from yahbah.agent import submit as submit_module
 from yahbah.agent.boards import GENERIC, GREENHOUSE
-from yahbah.agent.discover import StageFailed
+from yahbah.agent.discover import StageFailed, Trace
 from yahbah.agent.submit import submit_and_verify
 from yahbah.agent.tools import get_form_schema, run_js
 from yahbah.gmail.client import VerificationCode
@@ -337,6 +337,120 @@ async def test_a_submit_control_that_enables_a_moment_later_is_waited_for(browse
     claim = Claim()
     result = await run(browser, ctx, claim=claim)
     assert claim.calls == 1 and "Thank you" in result.confirmation_text
+
+
+# A Turnstile widget as Greenhouse mounts it (job-boards.greenhouse.io, measured 2026-12-09): the site's own
+# `div.application--turnstile > div#cf-turnstile` (no .cf-turnstile class; 69px high once rendered) holding the
+# 300x65 box (the real one is a cross-origin iframe in a closed shadow root: its box is all the page can see), the
+# 24px checkbox where Turnstile draws it (x 9-33, y 21-45) and the hidden response field. The page scrolls smoothly
+# (as Greenhouse's does) and the submit control sits far below the widget, so looking the control up leaves the
+# widget off-screen and only an instant scroll puts it where the click goes.
+# window.__captchaClicks counts every press on the widget; %(on_check)s runs when the checkbox itself is clicked.
+TURNSTILE = """<style>html { scroll-behavior: smooth; }</style>
+<div class="application--turnstile"><div id="cf-turnstile" style="height: 69px">
+  <div id="cf-rendered" style="position: relative; width: 300px; height: 65px">
+    <span id="cf-box" style="position: absolute; box-sizing: border-box; left: 9px; top: 21px; width: 24px;
+      height: 24px; border: 2px solid #666"></span>
+    <span style="position: absolute; left: 44px; top: 22px">Verify you are human</span>
+  </div>
+  <input type="hidden" name="cf-turnstile-response" value="%(token)s">
+</div></div><div style="height: 2500px"></div>"""
+TURNSTILE_SCRIPT = """window.__captchaClicks = 0;
+document.getElementById('cf-turnstile').addEventListener('mousedown', () => { window.__captchaClicks += 1; });
+document.getElementById('cf-box').addEventListener('click', () => { %(on_check)s });"""
+TURNSTILE_PASSES = """setTimeout(() => { document.querySelector('[name="cf-turnstile-response"]').value = 'token';
+  document.getElementById('submit').disabled = false; }, 600);"""
+# What Greenhouse does when Turnstile fails in headless Chrome (seen live): enables its submit control, no token.
+TURNSTILE_FAILS_OPEN = "document.getElementById('submit').disabled = false;"
+
+
+async def turnstile_page(browser, pages, on_check: str, *, disabled: bool = True, token: str = ""):
+    widget = TURNSTILE % {"token": token}
+    ctx = await opened(browser, page(pages, extra=widget, script=TURNSTILE_SCRIPT % {"on_check": on_check}))
+    if disabled:  # as Greenhouse does until the widget passes
+        await run_js(browser, "document.getElementById('submit').disabled = true")
+    return ctx
+
+
+def captcha_rows(trace) -> list[dict]:
+    return [r for r in trace.rows if r["note"].startswith("captcha checkbox clicked:")]
+
+
+async def test_a_captcha_checkbox_holding_submit_disabled_is_clicked_once_then_submit_goes_ahead(
+        browser, pages, fast, fixture_server, monkeypatch) -> None:
+    monkeypatch.setattr(submit_module, "ENABLE_WAIT_SECONDS", 0.5)
+    ctx = await turnstile_page(browser, pages, TURNSTILE_PASSES)
+    claim, trace = Claim(), Trace()
+    result = await run(browser, ctx, claim=claim, trace=trace)
+    assert claim.calls == 1 and "Thank you" in result.confirmation_text
+    assert await page_count(browser, "__captchaClicks") == 1
+    assert len(fixture_server.events_named("submit")) == 1
+    (row,) = captcha_rows(trace)
+    assert (row["stage"], row["method"]) == ("submit", "code")
+    assert row["note"] == "captcha checkbox clicked: turnstile; passed, submit control enabled"
+
+
+async def test_a_captcha_checkbox_that_does_not_pass_is_a_captcha_failure_after_one_click(
+        browser, pages, fast, fixture_server, monkeypatch) -> None:
+    monkeypatch.setattr(submit_module, "ENABLE_WAIT_SECONDS", 0.5)
+    monkeypatch.setattr(submit_module, "CAPTCHA_WAIT_SECONDS", 1.5)
+    ctx = await turnstile_page(browser, pages, "/* a puzzle, or a refusal: nothing passes */")
+    claim, trace = Claim(), Trace()
+    with pytest.raises(StageFailed) as exc:
+        await run(browser, ctx, claim=claim, trace=trace)
+    assert exc.value.reason == "captcha"
+    assert exc.value.detail == "turnstile checkbox did not pass; submit control stays disabled"
+    assert await page_count(browser, "__captchaClicks") == 1  # one click, never a second
+    assert claim.calls == 0 and fixture_server.events_named("submit") == []
+    assert [r["note"] for r in captcha_rows(trace)] == [
+        "captcha checkbox clicked: turnstile; did not pass, submit control still disabled"]
+
+
+async def test_a_submit_control_the_page_enables_without_a_captcha_token_is_not_clicked(
+        browser, pages, fast, fixture_server, monkeypatch) -> None:
+    """Greenhouse enables its submit control when Turnstile *fails*: only the token says the checkbox passed."""
+    monkeypatch.setattr(submit_module, "ENABLE_WAIT_SECONDS", 0.5)
+    monkeypatch.setattr(submit_module, "CAPTCHA_WAIT_SECONDS", 1.5)
+    ctx = await turnstile_page(browser, pages, TURNSTILE_FAILS_OPEN)
+    claim, trace = Claim(), Trace()
+    with pytest.raises(StageFailed) as exc:
+        await run(browser, ctx, claim=claim, trace=trace)
+    assert exc.value.reason == "captcha"
+    assert exc.value.detail == "turnstile checkbox did not pass; no token, though the page enabled its submit control"
+    assert await page_count(browser, "__captchaClicks") == 1
+    assert claim.calls == 0 and fixture_server.events_named("submit") == []
+    assert [r["note"] for r in captcha_rows(trace)] == [
+        "captcha checkbox clicked: turnstile; did not pass, submit control enabled"]
+
+
+async def test_an_enabled_submit_control_next_to_a_captcha_without_its_token_gets_the_one_click_first(
+        browser, pages, fast, fixture_server) -> None:
+    ctx = await turnstile_page(browser, pages, TURNSTILE_PASSES, disabled=False)
+    claim, trace = Claim(), Trace()
+    result = await run(browser, ctx, claim=claim, trace=trace)
+    assert claim.calls == 1 and "Thank you" in result.confirmation_text
+    assert await page_count(browser, "__captchaClicks") == 1 and len(fixture_server.events_named("submit")) == 1
+    assert [r["note"] for r in captcha_rows(trace)] == [
+        "captcha checkbox clicked: turnstile; passed, submit control enabled"]
+
+
+async def test_a_captcha_that_already_passed_next_to_an_enabled_submit_control_is_left_alone(
+        browser, pages, fast) -> None:
+    ctx = await turnstile_page(browser, pages, TURNSTILE_PASSES, disabled=False, token="earlier-token")
+    claim, trace = Claim(), Trace()
+    result = await run(browser, ctx, claim=claim, trace=trace)
+    assert claim.calls == 1 and "Thank you" in result.confirmation_text
+    assert await page_count(browser, "__captchaClicks") == 0 and captcha_rows(trace) == []
+
+
+async def test_only_a_rendered_turnstile_mount_point_counts_as_a_visible_captcha_widget(browser, pages) -> None:
+    from yahbah.agent.discover import read_page_evidence
+
+    await load(browser, page(pages, extra='<div class="application--turnstile"><div id="cf-turnstile"></div></div>'))
+    assert (await read_page_evidence(browser)).captcha_widgets == 0  # full width, 0px high: nothing rendered yet
+    await load(browser, page(pages, extra=TURNSTILE % {"token": ""}))
+    assert (await read_page_evidence(browser)).captcha_widgets == 1
+
 
 
 async def test_a_board_hook_may_pick_the_submit_control_but_not_a_step_button(browser, pages, fast, fixture_server) -> None:
